@@ -1,0 +1,14 @@
+# Core pipeline dependencies — pin minor versions for reproducibility.
+# Run:  pip install -r requirements.txt
+
+# Video extraction and download
+yt-dlp==2025.6.9
+
+# Firebase Admin SDK (Firestore client included)
+firebase-admin==6.5.0
+
+# Dailymotion Python SDK (OAuth2 + REST wrapper)
+dailymotion==0.2.7
+
+# HTTP client used for the multipart file-upload fallback
+requests==2.32.3
