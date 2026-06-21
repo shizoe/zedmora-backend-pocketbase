@@ -17,11 +17,13 @@ sudo add-apt-repository -y ppa:deadsnakes/ppa
 sudo apt update -q
 
 echo "==> Installing Python 3.12 and build tools"
+# python3.12-distutils does NOT exist: distutils was removed from the Python
+# 3.12 stdlib and is no longer packaged separately.  pip 21.3+ does not need
+# it (uses importlib.metadata instead).
 sudo apt install -y \
   python3.12 \
   python3.12-venv \
   python3.12-dev \
-  python3.12-distutils \
   gcc g++ make \
   libffi-dev libssl-dev \
   libblas-dev liblapack-dev \
