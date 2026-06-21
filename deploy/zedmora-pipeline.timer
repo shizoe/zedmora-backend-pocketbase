@@ -1,0 +1,21 @@
+# /etc/systemd/system/zedmora-pipeline.timer
+# Triggers zedmora-pipeline.service every 6 hours.
+# Adjust OnCalendar to change the cadence.
+#
+# Install together with zedmora-pipeline.service.
+
+[Unit]
+Description=Zedmora Pipeline — scheduled trigger
+Requires=zedmora-pipeline.service
+
+[Timer]
+# Run at 02:00, 08:00, 14:00, and 20:00 UTC every day.
+# Change to e.g. "*:0/30" for every 30 minutes.
+OnCalendar=*-*-* 02,08,14,20:00:00
+# If the server was offline during a scheduled window, run as soon as it comes up.
+Persistent=true
+# Jitter ±5 min to avoid thundering-herd if you run multiple instances.
+RandomizedDelaySec=300
+
+[Install]
+WantedBy=timers.target

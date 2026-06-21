@@ -1,0 +1,45 @@
+# /etc/systemd/system/zedmora-pipeline.service
+# Zedmora video ingestion pipeline — single-shot worker.
+# Activated by zedmora-pipeline.timer; do NOT enable directly.
+#
+# Install:
+#   sudo cp deploy/zedmora-pipeline.service /etc/systemd/system/zedmora-pipeline.service
+#   sudo cp deploy/zedmora-pipeline.timer   /etc/systemd/system/zedmora-pipeline.timer
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now zedmora-pipeline.timer
+
+[Unit]
+Description=Zedmora Video Ingestion Pipeline (single pass)
+After=network-online.target zedmora-api.service
+Wants=network-online.target
+Documentation=https://github.com/yourusername/zedmora-backend
+
+[Service]
+Type=oneshot
+User=mabo
+Group=mabo
+
+WorkingDirectory=/srv/apps/zedmora
+EnvironmentFile=/srv/apps/zedmora/app-pipeline.env
+
+ExecStart=/srv/apps/zedmora/.venv/bin/python -m src.orchestrator.orchestrator
+
+StandardOutput=append:/var/log/apps/zedmora-pipeline/app.log
+StandardError=append:/var/log/apps/zedmora-pipeline/app.log
+
+# Run to completion before timeout (long videos may take hours)
+TimeoutStartSec=14400   # 4h hard ceiling — adjust if runs take longer
+TimeoutStopSec=60
+
+# Hardening
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/srv/apps/zedmora /var/log/apps/zedmora-pipeline /tmp
+
+# Do NOT set Restart= here — the timer drives scheduling.
+# On unexpected failure, the timer will retry at the next scheduled interval.
+
+[Install]
+# Not installed directly; only via the timer unit.

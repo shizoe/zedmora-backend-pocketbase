@@ -1,0 +1,55 @@
+# /etc/systemd/system/zedmora-api.service
+# Zedmora dashboard + health API (uvicorn, continuous)
+#
+# Install:
+#   sudo cp deploy/zedmora-api.service /etc/systemd/system/zedmora-api.service
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now zedmora-api
+
+[Unit]
+Description=Zedmora Dashboard API (uvicorn)
+After=network-online.target
+Wants=network-online.target
+Documentation=https://github.com/yourusername/zedmora-backend
+
+[Service]
+Type=exec
+User=mabo
+Group=mabo
+
+WorkingDirectory=/srv/apps/zedmora
+EnvironmentFile=/srv/apps/zedmora/app-api.env
+
+ExecStart=/srv/apps/zedmora/.venv/bin/gunicorn \
+    src.orchestrator.api.main:app \
+    --workers 2 \
+    --worker-class uvicorn.workers.UvicornWorker \
+    --bind 127.0.0.1:8888 \
+    --timeout 60 \
+    --graceful-timeout 30 \
+    --keep-alive 5 \
+    --access-logfile /var/log/apps/zedmora-api/gunicorn-access.log \
+    --error-logfile  /var/log/apps/zedmora-api/gunicorn-error.log \
+    --log-level ${LOG_LEVEL:-warning}
+
+StandardOutput=append:/var/log/apps/zedmora-api/app.log
+StandardError=append:/var/log/apps/zedmora-api/app.log
+
+# Hardening
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/srv/apps/zedmora /var/log/apps/zedmora-api
+
+# Reliability
+Restart=always
+RestartSec=5
+StartLimitIntervalSec=120
+StartLimitBurst=5
+TimeoutStopSec=30
+KillMode=mixed
+KillSignal=SIGTERM
+
+[Install]
+WantedBy=multi-user.target

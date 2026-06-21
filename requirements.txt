@@ -12,3 +12,29 @@ dailymotion==0.2.7
 
 # HTTP client used for the multipart file-upload fallback
 requests==2.32.3
+
+# Observability: structured async JSON logging
+structlog==24.1.0
+
+# Observability: Prometheus metrics export
+prometheus-client==0.20.0
+
+# Fault tolerance: exponential-backoff retry with jitter
+tenacity==8.2.3
+
+# Health API: FastAPI server + ASGI runner
+fastapi==0.110.0
+uvicorn==0.28.0
+gunicorn==22.0.0
+
+# Scheduling: background alert evaluation engine
+APScheduler==3.10.4
+
+# Analytics: BigQuery data warehouse aggregation
+google-cloud-bigquery==3.21.0
+
+# Analytics: unsupervised anomaly detection (IsolationForest)
+scikit-learn==1.9.0
+
+# Automation: XGBoost duplicate video classifier
+xgboost==2.0.3
