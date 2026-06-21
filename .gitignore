@@ -1,2 +1,66 @@
-frontend/node_modules
+# ── Secrets & environment files ───────────────────────────────────────────────
 .env
+.env.*
+!.env.example          # keep the example templates
+!frontend/.env.example
+app-api.env
+app-pipeline.env
+
+# Firebase / Google credentials
+credentials/
+*.json
+!package.json          # keep package manifests
+!tsconfig*.json        # keep TypeScript configs
+!components.json       # keep shadcn config
+
+# ── Python ────────────────────────────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+*.so
+.venv/
+venv/
+env/
+*.egg-info/
+dist/
+build/
+.eggs/
+pip-wheel-metadata/
+
+# Test & coverage artefacts
+.pytest_cache/
+.coverage
+htmlcov/
+.tox/
+
+# Type-checker caches
+.mypy_cache/
+.pyright/
+.ruff_cache/
+
+# ── Node / Frontend ───────────────────────────────────────────────────────────
+frontend/node_modules/
+frontend/dist/          # built by deploy.sh on the server; not committed
+node_modules/
+
+# Vite cache
+frontend/.vite/
+
+# ── OS & editor noise ─────────────────────────────────────────────────────────
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*.swo
+*~
+.idea/
+.vscode/
+*.code-workspace
+
+# ── Logs ──────────────────────────────────────────────────────────────────────
+*.log
+logs/
+
+# ── Deployment artefacts (generated on the server, not committed) ─────────────
+frontend/.env.production
