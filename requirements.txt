@@ -8,7 +8,7 @@ yt-dlp==2025.6.9
 firebase-admin==6.5.0
 
 # Dailymotion Python SDK (OAuth2 + REST wrapper)
-dailymotion==0.2.7
+dailymotion==0.2.5
 
 # HTTP client used for the multipart file-upload fallback
 requests==2.32.3

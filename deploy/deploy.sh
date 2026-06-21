@@ -73,7 +73,13 @@ phase_git() {
         git -C "${APP_DIR}" fetch --prune origin
         git -C "${APP_DIR}" checkout "${GIT_BRANCH}"
         git -C "${APP_DIR}" reset --hard "origin/${GIT_BRANCH}"
-        git -C "${APP_DIR}" clean -fd
+        # Exclude secrets and env files that live in the repo directory but are
+        # never committed.  Without -e they would be silently deleted by clean.
+        git -C "${APP_DIR}" clean -fd \
+            -e app-api.env \
+            -e app-pipeline.env \
+            -e credentials/ \
+            -e frontend/.env.production
     else
         log "Cloning ${GIT_REPO} → ${APP_DIR}"
         mkdir -p "${APP_DIR}"
