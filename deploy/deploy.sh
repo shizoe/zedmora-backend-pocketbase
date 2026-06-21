@@ -197,6 +197,10 @@ phase_nginx() {
     local DST_AVAIL="${NGINX_AVAILABLE}/zedmora.conf"
     local DST_ENABLED="${NGINX_ENABLED}/zedmora.conf"
 
+    # Rate-limit zones must be in the http{} context — drop into conf.d/
+    sudo cp "${APP_DIR}/deploy/nginx-limits.conf" /etc/nginx/conf.d/zedmora-limits.conf
+    log "Installed /etc/nginx/conf.d/zedmora-limits.conf"
+
     sudo cp "${SRC}" "${DST_AVAIL}"
     [[ -L "${DST_ENABLED}" ]] || sudo ln -sf "${DST_AVAIL}" "${DST_ENABLED}"
 
