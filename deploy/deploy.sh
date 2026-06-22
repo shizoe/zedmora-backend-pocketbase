@@ -50,7 +50,7 @@ check_prereqs() {
     command -v git  >/dev/null 2>&1 || { err "git not found"; exit 1; }
 
     # Secrets must already be on the server before deploy runs.
-    local CREDS_FILE="${APP_DIR}/credentials/"
+    local CREDS_FILE="${APP_DIR}/credentials/firebase-service-account.json"
     local API_ENV="${APP_DIR}/app-api.env"
     local PIPELINE_ENV="${APP_DIR}/app-pipeline.env"
     local FRONTEND_ENV="${APP_DIR}/frontend/.env.production"
