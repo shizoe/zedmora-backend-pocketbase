@@ -14,17 +14,18 @@ export interface VideoEntry {
   video_id: string
   status: 'COMPLETED' | 'IN_PROGRESS' | 'FAILED' | 'BLOCKED' | 'UNKNOWN'
   updated_at: string
-  error: string
+  error?: string
+  title?: string
+  channel?: string
 }
 
 /** Dead-letter entry from `failed_videos` collection */
 export interface FailedVideo {
   video_id: string
-  title: string
-  source_url: string
-  retry_count: number
-  error: string
   failed_at: string
+  reason?: string
+  attempts: number
+  channel?: string
 }
 
 /** Per-channel metrics */

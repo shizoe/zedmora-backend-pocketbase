@@ -11,10 +11,10 @@ import { Select } from '@/components/ui/select'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { useVideos } from '@/hooks/useVideos'
-import { STATUS_LABELS, STATUS_VARIANTS, type VideoEntry } from '@/types'
+import { STATUS_LABELS, STATUS_VARIANTS, type VideoEntry, type VideoStatus } from '@/types'
 import { formatRelative, truncate } from '@/lib/utils'
 
-const STATUS_OPTIONS = ['', 'completed', 'processing', 'failed', 'blocked', 'pending'] as const
+const STATUS_FILTERS: VideoStatus[] = ['COMPLETED', 'IN_PROGRESS', 'FAILED', 'BLOCKED', 'UNKNOWN']
 
 export function VideoInspector() {
   const [search, setSearch]       = useState('')
@@ -72,8 +72,8 @@ export function VideoInspector() {
               className="w-full sm:w-44"
             >
               <option value="">All statuses</option>
-              {STATUS_OPTIONS.filter(Boolean).map(s => (
-                <option key={s} value={s}>{STATUS_LABELS[s] ?? s}</option>
+              {STATUS_FILTERS.map(s => (
+                <option key={s} value={s}>{STATUS_LABELS[s]}</option>
               ))}
             </Select>
 

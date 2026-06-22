@@ -27,8 +27,8 @@ export const SAMPLE_CHANNELS: ChannelMetric[] = [
 ]
 
 export const SAMPLE_VIDEOS: VideoEntry[] = [
-  { video_id: 'vid-001', title: 'Test video one', status: 'completed', channel: 'sport-chan', updated_at: new Date().toISOString() },
-  { video_id: 'vid-002', title: 'Test video two', status: 'blocked',   channel: 'news-chan',  updated_at: new Date().toISOString() },
+  { video_id: 'vid-001', title: 'Test video one', status: 'COMPLETED', channel: 'sport-chan', updated_at: new Date().toISOString() },
+  { video_id: 'vid-002', title: 'Test video two', status: 'BLOCKED',   channel: 'news-chan',  updated_at: new Date().toISOString() },
 ]
 
 export const SAMPLE_FAILED: FailedVideo[] = [

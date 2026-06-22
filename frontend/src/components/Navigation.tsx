@@ -37,7 +37,6 @@ export function Navigation() {
                     : 'text-muted-foreground hover:bg-accent hover:text-accent-foreground',
                 )
               }
-              aria-current={({ isActive }) => (isActive ? 'page' : undefined)}
             >
               {({ isActive }) => (
                 <>
