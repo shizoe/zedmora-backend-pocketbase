@@ -33,11 +33,47 @@ from pydantic import BaseModel
 
 from .health import app  # extend the existing FastAPI instance in-place
 
+# ── Firebase Admin SDK bootstrap ───────────────────────────────────────────────
+# The pipeline worker initialises Firebase inside get_firestore_client().
+# When the API runs as a standalone gunicorn process that code path is never
+# executed, so firebase_admin._apps stays empty and every call to
+# firestore.client() raises "The default Firebase app does not exist".
+# _get_db() catches that and returns None, making every dashboard endpoint
+# return empty data and the health check report firestore: FAIL.
+# Initialising here — at module-load time, before any request — fixes that.
+import os as _os
+import firebase_admin as _firebase_admin
+from firebase_admin import credentials as _fb_credentials
+
+
+def _init_firebase_admin() -> None:
+    """Initialise Firebase Admin SDK once for the API worker process."""
+    if _firebase_admin._apps:
+        return  # already done (e.g. test fixtures or multiple imports)
+    try:
+        _creds_path = (
+            _os.environ.get("FIREBASE_CREDENTIALS_PATH")
+            or _os.environ.get("GOOGLE_APPLICATION_CREDENTIALS")
+        )
+        if _creds_path:
+            _firebase_admin.initialize_app(_fb_credentials.Certificate(_creds_path))
+        else:
+            _firebase_admin.initialize_app()  # Application Default Credentials fallback
+    except Exception as _exc:
+        import logging as _logging
+        _logging.getLogger(__name__).warning(
+            "Firebase Admin SDK init failed at API startup: %s — Firestore "
+            "endpoints will return empty data until credentials are configured.",
+            _exc,
+        )
+
+
+_init_firebase_admin()
+
 # ── CORS ───────────────────────────────────────────────────────────────────────
 # Defaults permit the Vite dev-server (5173) and localhost.
 # Set CORS_ALLOWED_ORIGINS=https://dash.example.com,https://example.com in
 # production to add your public domain on top of the defaults.
-import os as _os
 
 _DEFAULT_ORIGINS = ["http://localhost:5173", "http://localhost:8888"]
 _extra = [o.strip() for o in _os.environ.get("CORS_ALLOWED_ORIGINS", "").split(",") if o.strip()]

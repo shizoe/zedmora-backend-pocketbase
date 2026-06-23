@@ -150,7 +150,7 @@ curl -s -o /dev/null -w "%{http_code}\n" \
 
 ---
 
-## 6. Summary of Changes vs. What Was Expected
+## 6. Summary of Changes vs. What Was Expected (Session 1 — 2026-06-23)
 
 | Expectation (APPLICATION_DOCUMENTATION.md) | Previous State | Fixed State |
 |--------------------------------------------|----------------|-------------|
@@ -158,3 +158,170 @@ curl -s -o /dev/null -w "%{http_code}\n" \
 | Assets loaded from `/dashboard/assets/` | 404 — alias was missing | 200 — alias strips prefix, maps to `dist/assets/` |
 | Bare `/` redirects to `/dashboard/` | `/` served broken `index.html` with missing JS | `/` → `302 /dashboard/` |
 | Service files reference correct app directory | Template pointed to `/srv/apps/zedmora` (wrong) | Template updated to `/srv/apps/zedmora-backend` |
+
+---
+
+## 7. "No Activity" Dashboard Bug — Event Stream Repair (Session 2 — 2026-06-23)
+
+### 7a. Problem Statement
+
+The React dashboard displayed "no activity yet" on every page. The API health check confirmed:
+
+```json
+{"status": "unhealthy", "connectivity": {"firestore": "FAIL", "dailymotion_api": "FAIL"}}
+```
+
+All `/api/stats`, `/api/channels`, `/api/videos`, and `/api/errors` endpoints returned empty arrays because the Firestore client was unavailable.
+
+### 7b. Root Cause: Firebase Admin Never Initialized in the API Process
+
+**`src/orchestrator/api/health.py` (line 123–124)** contains this guard:
+
+```python
+def _firestore_ping() -> None:
+    import firebase_admin
+    from firebase_admin import firestore
+
+    if not firebase_admin._apps:
+        raise RuntimeError("Firebase app not yet initialised")
+    ...
+```
+
+The pipeline worker (`src/orchestrator/orchestrator.py`) calls `firebase_admin.initialize_app(cred)` inside `get_firestore_client()`. But the **API service** runs as a completely separate gunicorn process — it never calls `get_firestore_client()`, so `firebase_admin._apps` stays empty throughout the process lifetime.
+
+Consequence chain:
+
+| Step | Effect |
+|------|--------|
+| gunicorn starts `src.orchestrator.api.main:app` | Firebase Admin is **not** initialised |
+| Health endpoint calls `_firestore_ping()` | Raises `RuntimeError("Firebase app not yet initialised")` |
+| `_check_firestore()` catches the error | Returns `"FAIL"` |
+| `_get_db()` in every API endpoint calls `firestore.client()` | Raises same error; caught; returns `None` |
+| All dashboard endpoints receive `db = None` | Return `[]` or empty dicts |
+| React dashboard receives empty responses | Renders "no activity yet" on all pages |
+
+### 7c. Fix Applied: `src/orchestrator/api/main.py`
+
+Added `_init_firebase_admin()` called at **module-load time** (before any request handler runs):
+
+```python
+import os as _os
+import firebase_admin as _firebase_admin
+from firebase_admin import credentials as _fb_credentials
+
+def _init_firebase_admin() -> None:
+    if _firebase_admin._apps:
+        return  # already done (e.g. test fixtures or multiple imports)
+    try:
+        _creds_path = (
+            _os.environ.get("FIREBASE_CREDENTIALS_PATH")
+            or _os.environ.get("GOOGLE_APPLICATION_CREDENTIALS")
+        )
+        if _creds_path:
+            _firebase_admin.initialize_app(_fb_credentials.Certificate(_creds_path))
+        else:
+            _firebase_admin.initialize_app()  # Application Default Credentials fallback
+    except Exception as _exc:
+        import logging as _logging
+        _logging.getLogger(__name__).warning(
+            "Firebase Admin SDK init failed at API startup: %s — Firestore "
+            "endpoints will return empty data until credentials are configured.",
+            _exc,
+        )
+
+_init_firebase_admin()
+```
+
+**Why module-load time:** gunicorn forks worker processes after importing the application module. Initialising at import time means every worker inherits a ready Firebase Admin instance before serving the first request. The `if _firebase_admin._apps: return` guard prevents double-initialisation if the module is reimported (e.g., gunicorn reloads).
+
+**Credential resolution order:**
+1. `FIREBASE_CREDENTIALS_PATH` — explicitly set in `app-api.env`; takes priority.
+2. `GOOGLE_APPLICATION_CREDENTIALS` — also set in `app-api.env`; same file, used as fallback.
+3. Bare `initialize_app()` — Application Default Credentials (e.g., GKE workload identity); last resort.
+
+**After applying this fix and restarting the API service (`sudo systemctl restart zedmora-api`), the health endpoint should return `firestore: "OK"` and all dashboard endpoints will return live data.**
+
+### 7d. Event Emission Verification
+
+`src/orchestrator/utils/events.py` was audited and confirmed correct:
+
+- `emit_event(db, event_type, ...)` writes directly to the `activity_log` Firestore collection.
+- `emit(event_type, ...)` uses a module-level `_active_db` set by `configure(db)` in the pipeline's `run()` function.
+- The pipeline (`src/orchestrator/orchestrator.py`) emits all 12 event types at the correct lifecycle points.
+- **No changes were required to `events.py`.**
+
+The `activity_log` collection will only contain data once the pipeline has been run with `SOURCE_CHANNELS` populated. To test event emission without waiting for the timer:
+
+```bash
+# Edit src/orchestrator/orchestrator.py and add at least one source channel URL, then:
+sudo systemctl start zedmora-pipeline.service
+sudo journalctl -u zedmora-pipeline -f
+```
+
+### 7e. Legacy Entry Point Removed
+
+**Problem:** `orchestrator.py` at the project root was a legacy standalone script that:
+- emitted **zero events** to `activity_log` (the dashboard's data source)
+- had **no retry policy**, dead-letter queue, or structured logging
+- created ambiguity about which file to run
+
+**Risk:** If an operator ran `python orchestrator.py` directly (or if a misconfigured deployment executed it), videos would be processed but the dashboard would show no activity, no failures, and no metrics — a silent black hole.
+
+**Action taken:**
+
+1. `orchestrator.py` (root) → copied to `archive/orchestrator.legacy.py` for reference.
+2. `orchestrator.py` (root) → **deleted** from the working tree.
+3. `archive/README.md` created with a capability comparison table.
+
+The sole authoritative ingestion entry point is:
+```bash
+python -m src.orchestrator.orchestrator
+```
+This is what `deploy/zedmora-pipeline.service` already uses (`ExecStart=.../python -m src.orchestrator.orchestrator`). No service file changes were required.
+
+### 7f. Files Changed in This Session
+
+| File | Action | Reason |
+|------|--------|--------|
+| `src/orchestrator/api/main.py` | **Modified** | Added `_init_firebase_admin()` — fixes Firestore FAIL and empty dashboard |
+| `orchestrator.py` (root) | **Deleted** | Legacy file with no event emission; removed per documentation recommendation |
+| `archive/orchestrator.legacy.py` | **Created** | Archived copy of deleted file for historical reference |
+| `archive/README.md` | **Created** | Explains the archive and compares legacy vs. current capabilities |
+
+### 7g. How to Apply the API Fix on the Live Server
+
+The API process must be restarted to pick up the new module-level init:
+
+```bash
+# Restart the API service (gunicorn workers reload and re-import main.py)
+sudo systemctl restart zedmora-api
+
+# Wait a few seconds, then verify Firestore connectivity
+curl -s http://127.0.0.1:8888/health | python3 -m json.tool
+
+# Expected after fix:
+# {
+#   "status": "healthy" or "degraded",
+#   "connectivity": {
+#     "firestore": "OK",        ← was FAIL before
+#     "dailymotion_api": "..."
+#   }
+# }
+
+# Verify the stats endpoint now returns real data (not empty):
+curl -s http://127.0.0.1:8888/api/stats | python3 -m json.tool
+```
+
+---
+
+## 8. Summary of All Changes Across Both Sessions
+
+| Expectation | Previous State | Fixed State |
+|-------------|----------------|-------------|
+| Dashboard JS bundle loads | 404 (path mismatch) | 200 (Nginx `alias` fix) |
+| `/dashboard/` served correctly | Nginx serving wrong path | Correct `alias` location block |
+| Bare `/` redirects to dashboard | No redirect | `302 /dashboard/` |
+| API service uses correct app directory | Template: `/srv/apps/zedmora` | `/srv/apps/zedmora-backend` |
+| Firebase Admin initialised in API process | Never called → all Firestore calls failed | `_init_firebase_admin()` at module-load time |
+| Dashboard shows live data | "no activity yet" (empty from `None` db) | Live Firestore data (after service restart) |
+| Single authoritative pipeline entry point | Two files; legacy root had no events | Legacy archived; `src/orchestrator/orchestrator.py` is sole entry point |
