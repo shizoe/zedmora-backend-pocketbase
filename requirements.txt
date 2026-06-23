@@ -3,6 +3,7 @@
 
 # Video extraction and download
 yt-dlp==2025.6.9
+curl_cffi>=0.7.0     # required by yt-dlp for browser impersonation (Dailymotion m3u8)
 
 # Firebase Admin SDK (Firestore client included)
 firebase-admin==6.5.0
@@ -12,6 +13,7 @@ dailymotion==0.2.5
 
 # HTTP client used for the multipart file-upload fallback
 requests==2.32.3
+requests-toolbelt>=1.0.0  # streaming multipart upload (no temp-file buffering)
 
 # Observability: structured async JSON logging
 structlog==24.1.0

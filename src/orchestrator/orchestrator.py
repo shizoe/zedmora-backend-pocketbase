@@ -14,6 +14,8 @@ upload when the direct path fails.
 from __future__ import annotations
 
 import os
+import subprocess
+import sys
 import time
 import traceback
 import uuid
@@ -25,6 +27,7 @@ import yt_dlp
 import firebase_admin
 from firebase_admin import credentials, firestore
 import dailymotion as dm_sdk
+from requests_toolbelt import MultipartEncoder
 
 from .utils.logger import bind_context, clear_context, get_logger
 from .utils.metrics import (
@@ -37,6 +40,7 @@ from .utils.metrics import (
 from .retry_policy import (
     BlockedVideoError,
     FailedVideoError,
+    RateLimitedError,
     send_to_dead_letter,
     video_upload_retry,
 )
@@ -65,15 +69,22 @@ DM_PASSWORD               = _require("DM_PASSWORD")
 
 # Populate this list with the source Dailymotion channel URLs to scrape.
 SOURCE_CHANNELS: list[str] = [
-    # "https://www.dailymotion.com/user/CHANNEL_HANDLE_1/videos",
-    # "https://www.dailymotion.com/user/CHANNEL_HANDLE_2/videos",
+    "https://www.dailymotion.com/user/TheMorningShoot/videos",
+    "https://www.dailymotion.com/user/Glacier.Motion/videos",
+    "https://www.dailymotion.com/user/Voltage.Cinema/videos",
+    "https://www.dailymotion.com/user/Velvet.Memories/videos",
 ]
 
 # Where the video is staged locally when the direct-URL path fails.
 TMP_FILE = Path("/tmp/current_download.mp4")
 
 # Seconds to sleep between successive video operations (rate-limit courtesy).
-INTER_VIDEO_DELAY = 3
+INTER_VIDEO_DELAY = 30
+
+# Proactive upload cap: stop before hitting the Dailymotion API ceiling.
+# Default 96 suits partner-tier accounts (~4 runs/day × 24 uploads/run).
+# Set to 15 for standard accounts. Override via env var.
+MAX_DAILY_UPLOADS: int = int(os.environ.get("MAX_DAILY_UPLOADS", "96"))
 
 # ─── Firebase ─────────────────────────────────────────────────────────────────
 
@@ -192,19 +203,21 @@ def list_channel_videos(channel_url: str) -> list[dict]:
     )
     return entries
 
-# ─── Download tier ────────────────────────────────────────────────────────────
+# ─── Download / streaming helpers ─────────────────────────────────────────────
+
+def _yt_dlp_bin() -> str:
+    return str(Path(sys.executable).parent / "yt-dlp")
+
 
 def download_video(video_url: str) -> bool:
-    """Downloads the video stream at max 1080p into TMP_FILE."""
+    """
+    Disk-based fallback: downloads to TMP_FILE when streaming is unavailable.
+    Uses 'best' to select the highest-quality pre-muxed stream (no FFmpeg merge).
+    """
     TMP_FILE.unlink(missing_ok=True)
 
     ydl_opts = {
-        "format": (
-            "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]"
-            "/bestvideo[height<=1080]+bestaudio"
-            "/best[height<=1080]"
-        ),
-        "merge_output_format": "mp4",
+        "format": "best",   # pre-muxed; avoids FFmpeg merge for HLS sources
         "outtmpl": str(TMP_FILE),
         "quiet": True,
         "no_warnings": True,
@@ -232,6 +245,83 @@ def download_video(video_url: str) -> bool:
         )
     return success
 
+
+def _stream_to_upload_url(video_url: str, upload_url: str) -> str:
+    """
+    Zero-disk streaming pipeline:
+      yt-dlp (HLS → MPEG-TS via stdout)
+        | FFmpeg (remux to fragmented MP4 via stdout)
+          | requests-toolbelt MultipartEncoder (streaming multipart POST)
+
+    Fragmented MP4 (-movflags frag_keyframe+empty_moov) allows sequential
+    writing without seeking, so it can be streamed through a pipe.
+    MultipartEncoder streams the multipart body chunk-by-chunk without
+    buffering the entire video in memory.
+
+    Returns the Dailymotion file URL on success.
+    Raises RuntimeError if either subprocess exits non-zero.
+    """
+    yt_dlp_proc = subprocess.Popen(
+        [
+            _yt_dlp_bin(),
+            "--quiet", "--no-warnings",
+            "--format", "best",
+            "--hls-use-mpegts",   # emit HLS segments sequentially as MPEG-TS
+            "--output", "-",       # write to stdout
+            video_url,
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    )
+
+    ffmpeg_proc = subprocess.Popen(
+        [
+            "ffmpeg",
+            "-loglevel", "error",
+            "-i", "pipe:0",                        # read MPEG-TS from yt-dlp
+            "-c", "copy",                          # no re-encode
+            "-f", "mp4",
+            "-movflags", "frag_keyframe+empty_moov",  # streamable fragmented MP4
+            "pipe:1",                              # write to stdout
+        ],
+        stdin=yt_dlp_proc.stdout,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    )
+    # Let yt_dlp receive SIGPIPE if FFmpeg exits early
+    yt_dlp_proc.stdout.close()  # type: ignore[union-attr]
+
+    try:
+        encoder = MultipartEncoder(
+            fields={"file": ("video.mp4", ffmpeg_proc.stdout, "video/mp4")}
+        )
+        resp = requests.post(
+            upload_url,
+            data=encoder,
+            headers={"Content-Type": encoder.content_type},
+            timeout=3600,
+        )
+    finally:
+        # Always drain and wait — avoids zombie processes
+        try:
+            ffmpeg_proc.stdout.close()  # type: ignore[union-attr]
+        except Exception:
+            pass
+        ffmpeg_rc  = ffmpeg_proc.wait()
+        yt_dlp_rc  = yt_dlp_proc.wait()
+
+    if yt_dlp_rc != 0:
+        raise RuntimeError(f"yt-dlp stream process exited {yt_dlp_rc}")
+    if ffmpeg_rc != 0:
+        raise RuntimeError(f"FFmpeg remux process exited {ffmpeg_rc}")
+
+    resp.raise_for_status()
+    file_url = resp.json().get("url")
+    if not file_url:
+        raise RuntimeError(f"Upload endpoint returned no file URL: {resp.text[:300]}")
+    return file_url
+
+
 # ─── Upload tier ──────────────────────────────────────────────────────────────
 
 _VIDEO_FIELDS = "id,private_id,title,status,channel"
@@ -257,6 +347,9 @@ def upload_via_direct_url(
     Server-side ingestion: passes the source URL to Dailymotion so their
     infrastructure pulls the file — no local bandwidth or disk consumed.
     Requires partner-tier API access on the destination account.
+
+    Re-raises RateLimitedError immediately so the circuit breaker can fire
+    without wasting time on a stream that will also be rejected.
     """
     try:
         resp = _commit_video(client, source_url, title)
@@ -266,16 +359,39 @@ def upload_via_direct_url(
             log.info("upload_direct_url_ok", stage="upload", status="COMPLETED")
             return resp
     except Exception as exc:
+        if _is_rate_limited(exc):
+            raise RateLimitedError(str(exc)) from exc
         log.debug("upload_direct_url_rejected", stage="upload", reason=str(exc))
     return None
 
 
+def upload_via_stream(client: dm_sdk.Dailymotion, source_url: str, title: str) -> dict:
+    """
+    Zero-disk streaming upload: yt-dlp | FFmpeg | multipart POST, all via pipes.
+    Falls through to upload_via_local_file if the stream pipeline fails.
+    """
+    slot = client.get("/file/upload")
+    upload_url = (slot or {}).get("upload_url")
+    if not upload_url:
+        raise RuntimeError(f"Dailymotion /file/upload returned no upload_url: {slot}")
+
+    log.info("upload_stream_starting", stage="upload", source_url=source_url)
+    file_url = _stream_to_upload_url(source_url, upload_url)
+
+    result = _commit_video(client, file_url, title)
+    if not isinstance(result, dict) or not result.get("id"):
+        raise RuntimeError(f"Video commit returned unexpected response: {result}")
+
+    videos_uploaded.labels(strategy="stream").inc()
+    emit(EventType.UPLOAD_VIA_LOCAL)   # reuse LOCAL event — same commit path
+    log.info("upload_stream_ok", stage="upload", status="COMPLETED")
+    return result
+
+
 def upload_via_local_file(client: dm_sdk.Dailymotion, title: str) -> dict:
     """
-    Local-file upload:
-      1. Obtain a single-use upload URL from /file/upload.
-      2. POST the mp4 payload as multipart to that URL.
-      3. Pass the returned file URL to /me/videos to commit the asset.
+    Disk-based fallback upload used when the streaming pipeline fails.
+    Reads TMP_FILE (written by download_video) and posts as multipart.
     """
     slot = client.get("/file/upload")
     upload_url = (slot or {}).get("upload_url")
@@ -287,7 +403,7 @@ def upload_via_local_file(client: dm_sdk.Dailymotion, title: str) -> dict:
         resp = requests.post(
             upload_url,
             files={"file": (TMP_FILE.name, fh, "video/mp4")},
-            timeout=600,
+            timeout=3600,
         )
     resp.raise_for_status()
     file_url = resp.json().get("url")
@@ -309,24 +425,45 @@ def upload_video(
     source_url: str,
     title: str,
 ) -> dict:
-    """Tries zero-bandwidth direct-URL ingestion; falls back to local download."""
+    """
+    Upload strategy (in priority order):
+      1. Direct-URL ingestion — Dailymotion pulls from source (zero local I/O).
+      2. Streaming pipeline  — yt-dlp | FFmpeg | multipart POST (no temp file).
+      3. Disk fallback       — download to TMP_FILE then POST (most compatible).
+    """
     result = upload_via_direct_url(client, source_url, title)
     if result:
         return result
 
-    log.info("upload_fallback_to_local", stage="upload", reason="direct_url_unavailable")
+    log.info("upload_fallback_to_stream", stage="upload", reason="direct_url_unavailable")
+    try:
+        return upload_via_stream(client, source_url, title)
+    except Exception as exc:
+        if _is_rate_limited(exc):
+            raise RateLimitedError(str(exc)) from exc
+        log.warning(
+            "upload_stream_failed_falling_back_to_disk",
+            stage="upload",
+            reason=str(exc)[:200],
+        )
+
+    log.info("upload_fallback_to_disk", stage="upload", reason="stream_pipeline_failed")
     if not download_video(source_url):
         raise RuntimeError("yt-dlp download failed or produced an empty file.")
-
     return upload_via_local_file(client, title)
 
 # ─── Per-video pipeline orchestration ────────────────────────────────────────
 
-_COPYRIGHT_KEYWORDS = frozenset({"copyright", "content_owner", "blocked", "dmca", "takedown"})
+_COPYRIGHT_KEYWORDS  = frozenset({"copyright", "content_owner", "blocked", "dmca", "takedown"})
+_RATE_LIMIT_KEYWORDS = frozenset({"rate limit", "rate_limit", "slow down", "upload rate"})
 
 
 def _is_blocked(exc: BaseException) -> bool:
     return any(kw in str(exc).lower() for kw in _COPYRIGHT_KEYWORDS)
+
+
+def _is_rate_limited(exc: BaseException) -> bool:
+    return any(kw in str(exc).lower() for kw in _RATE_LIMIT_KEYWORDS)
 
 
 @video_upload_retry
@@ -337,13 +474,22 @@ def _attempt_upload(
 ) -> dict:
     """
     Single upload attempt decorated with the tenacity retry policy.
-    Raises BlockedVideoError (no retry) or FailedVideoError (up to 3 retries).
+
+    Exception routing:
+      BlockedVideoError  — permanent rights block; no retry, no dead-letter.
+      RateLimitedError   — API quota exceeded; propagates immediately to trigger
+                           the circuit breaker in process_video / run().
+      FailedVideoError   — transient error; retried up to MAX_ATTEMPTS times.
     """
     try:
         return upload_video(client, source_url, title)
+    except RateLimitedError:
+        raise  # pass through; not subject to retry
     except Exception as exc:
         if _is_blocked(exc):
             raise BlockedVideoError(str(exc)) from exc
+        if _is_rate_limited(exc):
+            raise RateLimitedError(str(exc)) from exc
         raise FailedVideoError(str(exc)) from exc
 
 
@@ -352,7 +498,15 @@ def process_video(
     client: dm_sdk.Dailymotion,
     entry: dict,
     _predictor: Any | None = None,
-) -> None:
+) -> bool:
+    """
+    Validate, deduplicate, upload, and catalog a single video entry.
+
+    Returns True if the video was successfully uploaded, False for all other
+    outcomes (skip, block, failure). Raises RateLimitedError to the caller
+    when the Dailymotion upload quota is exceeded — the caller is responsible
+    for breaking the processing loop and exiting cleanly.
+    """
     video_id    = entry.get("id") or ""
     video_url   = entry.get("url") or entry.get("webpage_url") or ""
     title       = (entry.get("title") or "Untitled").strip()
@@ -361,7 +515,7 @@ def process_video(
     if not video_id or not video_url:
         log.warning("video_skip_bad_entry", stage="scrape", reason="missing id or url")
         emit_event(db, EventType.VIDEO_SKIPPED, extra={"reason": "missing_id_or_url"})
-        return
+        return False
 
     if _predictor is not None and _predictor.is_duplicate(entry):
         log.info(
@@ -372,7 +526,7 @@ def process_video(
             reason="ml_duplicate_prediction",
         )
         emit_event(db, EventType.VIDEO_SKIPPED, video_id=video_id, extra={"reason": "ml_duplicate"})
-        return
+        return False
 
     if is_completed(db, video_id):
         log.info(
@@ -383,7 +537,7 @@ def process_video(
             reason="already_completed",
         )
         emit_event(db, EventType.VIDEO_SKIPPED, video_id=video_id, extra={"reason": "already_completed"})
-        return
+        return False
 
     emit_event(db, EventType.VIDEO_PROCESSING, video_id=video_id)
     log.info("video_start", video_id=video_id, stage="upload", status="IN_PROGRESS")
@@ -417,9 +571,31 @@ def process_video(
             duration=round(duration, 3),
             dm_id=dm_id,
         )
+        return True
+
+    except RateLimitedError as exc:
+        # ── Circuit breaker ───────────────────────────────────────────────────
+        # Mark this video as RATE_LIMITED (not FAILED — it was not a code error).
+        # Do NOT dead-letter it; the next scheduled run will retry it normally.
+        # Re-raise so run() can break the loop and exit with code 0.
+        set_ledger_status(db, video_id, "RATE_LIMITED", error=str(exc))
+        emit_event(db, EventType.VIDEO_SKIPPED, video_id=video_id, extra={"reason": "rate_limited"})
+        log.warning(
+            "video_rate_limited_circuit_open",
+            video_id=video_id,
+            stage="upload",
+            status="RATE_LIMITED",
+            error=str(exc),
+            remediation_hint=(
+                "Dailymotion upload quota reached. Pipeline halting cleanly. "
+                "Remaining videos will be processed in the next scheduled run. "
+                "Check MAX_DAILY_UPLOADS env var or contact Dailymotion support "
+                "to raise account limits."
+            ),
+        )
+        raise  # propagate to run() — do NOT dead-letter
 
     except BlockedVideoError as exc:
-        # Copyright / DMCA block — no retry, no dead-letter, log for manual review.
         err_text = str(exc)
         set_ledger_status(db, video_id, "BLOCKED", error=err_text)
         videos_blocked_or_failed.labels(error_type="BLOCKED").inc()
@@ -433,9 +609,9 @@ def process_video(
             stack_trace=traceback.format_exc(),
             remediation_hint="Manual rights review required before this video can be uploaded.",
         )
+        return False
 
     except FailedVideoError as exc:
-        # All retry attempts exhausted — route to dead-letter collection.
         err_text = traceback.format_exc()
         set_ledger_status(db, video_id, "FAILED", error=err_text)
         videos_blocked_or_failed.labels(error_type="FAILED").inc()
@@ -452,6 +628,7 @@ def process_video(
                 "Check Dailymotion API connectivity and source video availability."
             ),
         )
+        return False
 
     finally:
         TMP_FILE.unlink(missing_ok=True)
@@ -469,8 +646,10 @@ def run() -> None:
 
     db     = get_firestore_client()
     client = build_dm_client()
-    _configure_events(db)  # enable module-level emit() for upload-tier functions
-    _start_alert_scheduler(db)  # 5-minute alert evaluation loop
+    _configure_events(db)
+    _start_alert_scheduler(db)
+
+    successful_uploads = 0
 
     for channel_url in SOURCE_CHANNELS:
         channel = _channel_label(channel_url)
@@ -493,13 +672,62 @@ def run() -> None:
             )
             continue
 
-        _predictor = _get_dedup_predictor()
+        # ML predictor disabled: extract_flat yt-dlp entries have duration=0 and
+        # filesize=0, which land inside the synthetic duplicate archetype range and
+        # produce 100% false-positives. Firestore ingestion_ledger is authoritative.
+        _predictor = None
+        rate_limited = False
+
         for i, entry in enumerate(entries, start=1):
+            # ── Proactive upload cap ──────────────────────────────────────────
+            if successful_uploads >= MAX_DAILY_UPLOADS:
+                log.warning(
+                    "pipeline_upload_cap_reached",
+                    stage="upload",
+                    successful_uploads=successful_uploads,
+                    max_daily_uploads=MAX_DAILY_UPLOADS,
+                    remediation_hint=(
+                        f"Reached MAX_DAILY_UPLOADS={MAX_DAILY_UPLOADS}. "
+                        "Stopping proactively to avoid API rate limit. "
+                        "Set MAX_DAILY_UPLOADS env var to adjust the threshold."
+                    ),
+                )
+                rate_limited = True
+                break
+
             log.info("video_queue", stage="scrape", index=i, total=len(entries))
-            process_video(db, client, entry, _predictor=_predictor)
+            try:
+                uploaded = process_video(db, client, entry, _predictor=_predictor)
+                if uploaded:
+                    successful_uploads += 1
+            except RateLimitedError:
+                # ── Circuit breaker triggered ─────────────────────────────────
+                # process_video already updated the ledger and emitted an event.
+                # Break both loops and exit cleanly — systemd must not see a crash.
+                log.warning(
+                    "pipeline_rate_limit_circuit_open",
+                    stage="upload",
+                    successful_uploads=successful_uploads,
+                    remediation_hint=(
+                        "Dailymotion upload rate limit hit. Pipeline halting after "
+                        f"{successful_uploads} upload(s) this pass. "
+                        "Remaining videos will be retried in the next scheduled run."
+                    ),
+                )
+                rate_limited = True
+                break
+
             time.sleep(_get_current_delay(db))
 
-    log.info("pipeline_complete", stage="catalog", status="COMPLETED")
+        if rate_limited:
+            break  # exit channel loop; no point scraping further channels
+
+    log.info(
+        "pipeline_complete",
+        stage="catalog",
+        status="COMPLETED",
+        successful_uploads=successful_uploads,
+    )
     clear_context()
 
 

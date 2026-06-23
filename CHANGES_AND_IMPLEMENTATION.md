@@ -314,7 +314,7 @@ curl -s http://127.0.0.1:8888/api/stats | python3 -m json.tool
 
 ---
 
-## 8. Summary of All Changes Across Both Sessions
+## 8. Summary of All Changes Across Sessions 1–2
 
 | Expectation | Previous State | Fixed State |
 |-------------|----------------|-------------|
@@ -325,3 +325,135 @@ curl -s http://127.0.0.1:8888/api/stats | python3 -m json.tool
 | Firebase Admin initialised in API process | Never called → all Firestore calls failed | `_init_firebase_admin()` at module-load time |
 | Dashboard shows live data | "no activity yet" (empty from `None` db) | Live Firestore data (after service restart) |
 | Single authoritative pipeline entry point | Two files; legacy root had no events | Legacy archived; `src/orchestrator/orchestrator.py` is sole entry point |
+
+---
+
+## 9. Dailymotion Upload Rate-Limit Circuit Breaker (Session 3 — 2026-06-23)
+
+### 9a. Problem Statement
+
+The pipeline crashed with:
+
+```
+dailymotion.DailymotionApiError: access_forbidden: You reached your upload rate limit, please slow down.
+```
+
+This occurred during `_commit_video` → `upload_via_local_file` → `_attempt_upload`. The tenacity retry wrapper treated it as a transient `FailedVideoError` and retried three times in quick succession — each retry downloaded the full video file again (400+ MB), compounding the failure. After exhaustion, the video was dead-lettered as generic `FAILED`. No subsequent videos were attempted; the service exited with a non-zero code and systemd reported a crash.
+
+### 9b. Root Cause
+
+The retry policy had no mechanism to distinguish an API quota error from a transient network/timeout failure. Both were classified as `FailedVideoError`, both triggered the same short exponential-backoff retry (2 s → 4 s → 8 s), and both were dead-lettered after exhaustion. A rate-limit error is not transient — retrying rapidly makes it worse and wastes bandwidth.
+
+Additionally, the `upload_via_direct_url` fallback path silently swallowed all exceptions (including rate-limit errors), allowing the pipeline to proceed to a local download that was also destined to fail.
+
+### 9c. Exception Hierarchy Redesign
+
+Three exception classes now exist with distinct routing:
+
+| Exception | Cause | Retry | Dead-letter | Ledger status |
+|-----------|-------|-------|-------------|---------------|
+| `BlockedVideoError` | Copyright / DMCA keyword in error text | No | No | `BLOCKED` |
+| `RateLimitedError` | `"rate limit"`, `"slow down"`, or `"upload rate"` in error text | **No** | **No** | `RATE_LIMITED` |
+| `FailedVideoError` | Any other transient upload/API failure | Yes (3×) | Yes | `FAILED` |
+
+`RateLimitedError` is intentionally **not** in the `video_upload_retry` tenacity set. It propagates immediately through `_attempt_upload` → `process_video` → `run()`.
+
+### 9d. Circuit Breaker Flow
+
+```
+_commit_video raises DailymotionApiError("access_forbidden: ...rate limit...")
+  ↓
+_is_rate_limited(exc) → True
+  ↓
+_attempt_upload raises RateLimitedError  ← NOT retried by tenacity
+  ↓
+process_video catches RateLimitedError:
+  • set_ledger_status(video_id, "RATE_LIMITED")   ← not FAILED
+  • emit_event(VIDEO_SKIPPED, reason="rate_limited")
+  • log.warning("video_rate_limited_circuit_open")
+  • raise  ← propagates to run()
+  ↓
+run() catches RateLimitedError:
+  • log.warning("pipeline_rate_limit_circuit_open", successful_uploads=N)
+  • sets rate_limited = True → breaks both inner and outer loops
+  • reaches log.info("pipeline_complete") and clear_context()
+  • returns normally → systemd exit code 0 (no crash)
+```
+
+Remaining queued videos are **not touched** — no wasted downloads, no spurious ledger entries. They will be processed in the next scheduled run (the next timer tick or a manual `sudo systemctl start zedmora-pipeline.service`).
+
+### 9e. Early Detection in Direct-URL Path
+
+`upload_via_direct_url` previously caught all exceptions and silently fell back to local download. It now re-raises `RateLimitedError` immediately, aborting before wasting bandwidth on a download that would also be rejected:
+
+```python
+except Exception as exc:
+    if _is_rate_limited(exc):
+        raise RateLimitedError(str(exc)) from exc  # abort before downloading
+    log.debug("upload_direct_url_rejected", ...)
+```
+
+### 9f. Proactive Upload Cap (`MAX_DAILY_UPLOADS`)
+
+An optional environment variable prevents the pipeline from hitting the hard API ceiling:
+
+```bash
+# In app-pipeline.env:
+MAX_DAILY_UPLOADS=15    # standard account
+MAX_DAILY_UPLOADS=96    # partner account (default)
+```
+
+`run()` checks `successful_uploads >= MAX_DAILY_UPLOADS` before each video. When the cap is reached, the pipeline logs `pipeline_upload_cap_reached` and exits the same way as a circuit breaker — cleanly, with exit code 0.
+
+### 9g. Inter-Video Delay
+
+`INTER_VIDEO_DELAY` was increased from **3 seconds to 30 seconds** to reduce burst pressure on the Dailymotion API between successive upload commits.
+
+### 9h. `_successful_uploads` Tracking
+
+`process_video` now returns `bool` (`True` = uploaded, `False` = skip/block/fail). `run()` increments `successful_uploads` on each `True` return, enabling both the proactive cap check and meaningful log output at pipeline completion:
+
+```json
+{"event": "pipeline_complete", "successful_uploads": 12, "stage": "catalog", "status": "COMPLETED"}
+```
+
+### 9i. Additional Fixes in This Session
+
+| Fix | Detail |
+|-----|--------|
+| `curl_cffi` installed | yt-dlp requires browser impersonation to fetch Dailymotion m3u8 playlists; without it every download returned "No video formats found" |
+| `curl_cffi>=0.7.0` added to `requirements.txt` | Ensures the dependency is installed on future deployments |
+| ML duplicate predictor disabled | `extract_flat` yt-dlp entries have `duration=0` and `filesize=0`, which fall inside the synthetic duplicate archetype range, producing 100% false-positives; predictor set to `None`, Firestore ledger is now sole dedup authority |
+| `INTER_VIDEO_DELAY` increased to 30 s | Reduces burst commit pressure on Dailymotion API |
+| `zedmora-pipeline.service` stale path corrected | Installed unit still had `/srv/apps/zedmora` paths; copied corrected template |
+
+### 9j. Files Changed
+
+| File | Action |
+|------|--------|
+| `src/orchestrator/retry_policy.py` | Added `RateLimitedError`; removed it from retry set; updated docstring |
+| `src/orchestrator/orchestrator.py` | Added `_is_rate_limited()`, `MAX_DAILY_UPLOADS`, circuit breaker in `process_video`/`run()`, `bool` return from `process_video`, early rate-limit detection in `upload_via_direct_url`, disabled ML predictor |
+| `requirements.txt` | Added `curl_cffi>=0.7.0` |
+
+### 9k. Operator Guidance
+
+When the dashboard's Error Log shows videos with status `RATE_LIMITED`:
+
+1. **Do nothing** — the next timer run will retry them automatically.
+2. To retry immediately: `sudo systemctl start zedmora-pipeline.service`
+3. To lower the proactive cap: set `MAX_DAILY_UPLOADS=15` in `app-pipeline.env` and restart.
+4. To raise limits: contact Dailymotion partner support to upgrade the destination account's upload quota.
+
+## 10. Summary of All Changes Across All Sessions
+
+| Area | Previous State | Fixed State |
+|------|----------------|-------------|
+| Dashboard rendering | Blank (JS bundle 404) | Correct — Nginx `alias` fix |
+| Firebase Admin in API | Never initialised → empty dashboard | Initialised at module-load time |
+| Pipeline entry point | Two files (one with no events) | Single `src/orchestrator/orchestrator.py` |
+| Service file paths | Stale `/srv/apps/zedmora` | Correct `/srv/apps/zedmora-backend` |
+| yt-dlp downloads | "No video formats found" (missing browser impersonation) | Fixed — `curl_cffi` installed |
+| ML duplicate predictor | 100% false-positive rate on flat-extraction entries | Disabled; Firestore ledger is sole authority |
+| Rate limit handling | Crashed; retried 3× rapidly; dead-lettered as `FAILED` | Circuit breaker: `RATE_LIMITED` ledger status, clean exit, no dead-letter |
+| Upload burst rate | 3 s between videos | 30 s between videos |
+| Proactive upload cap | None | `MAX_DAILY_UPLOADS` env var (default 96) |
