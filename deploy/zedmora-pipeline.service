@@ -19,10 +19,10 @@ Type=oneshot
 User=mabo
 Group=mabo
 
-WorkingDirectory=/srv/apps/zedmora
-EnvironmentFile=/srv/apps/zedmora/app-pipeline.env
+WorkingDirectory=/srv/apps/zedmora-backend
+EnvironmentFile=/srv/apps/zedmora-backend/app-pipeline.env
 
-ExecStart=/srv/apps/zedmora/.venv/bin/python -m src.orchestrator.orchestrator
+ExecStart=/srv/apps/zedmora-backend/.venv/bin/python -m src.orchestrator.orchestrator
 
 StandardOutput=append:/var/log/apps/zedmora-pipeline/app.log
 StandardError=append:/var/log/apps/zedmora-pipeline/app.log
@@ -36,7 +36,7 @@ NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict
 ProtectHome=read-only
-ReadWritePaths=/srv/apps/zedmora /var/log/apps/zedmora-pipeline /tmp
+ReadWritePaths=/srv/apps/zedmora-backend /var/log/apps/zedmora-pipeline /tmp
 
 # Do NOT set Restart= here — the timer drives scheduling.
 # On unexpected failure, the timer will retry at the next scheduled interval.

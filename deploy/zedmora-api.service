@@ -17,10 +17,10 @@ Type=exec
 User=mabo
 Group=mabo
 
-WorkingDirectory=/srv/apps/zedmora
-EnvironmentFile=/srv/apps/zedmora/app-api.env
+WorkingDirectory=/srv/apps/zedmora-backend
+EnvironmentFile=/srv/apps/zedmora-backend/app-api.env
 
-ExecStart=/srv/apps/zedmora/.venv/bin/gunicorn \
+ExecStart=/srv/apps/zedmora-backend/.venv/bin/gunicorn \
     src.orchestrator.api.main:app \
     --workers 2 \
     --worker-class uvicorn.workers.UvicornWorker \
@@ -40,7 +40,7 @@ NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict
 ProtectHome=read-only
-ReadWritePaths=/srv/apps/zedmora /var/log/apps/zedmora-api
+ReadWritePaths=/srv/apps/zedmora-backend /var/log/apps/zedmora-api
 
 # Reliability
 Restart=always
