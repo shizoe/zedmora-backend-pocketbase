@@ -8,12 +8,8 @@ curl_cffi>=0.7.0     # required by yt-dlp for browser impersonation (Dailymotion
 # Firebase Admin SDK (Firestore client included)
 firebase-admin==6.5.0
 
-# Dailymotion Python SDK (OAuth2 + REST wrapper)
-dailymotion==0.2.5
-
-# HTTP client used for the multipart file-upload fallback
+# HTTP client (used for Archive.org S3-compatible PUT uploads)
 requests==2.32.3
-requests-toolbelt>=1.0.0  # streaming multipart upload (no temp-file buffering)
 
 # Observability: structured async JSON logging
 structlog==24.1.0

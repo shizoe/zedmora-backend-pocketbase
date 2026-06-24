@@ -6,11 +6,11 @@ Each document is guaranteed to be < 1 KB. The collection is capped at
 50,000 documents; once every PRUNE_SAMPLE_RATE writes a lightweight probe
 is run and the oldest PRUNE_BATCH documents are deleted if the cap is met.
 
-Supported event types (exactly 12):
+Supported event types (exactly 11):
   SCRAPE_STARTED, SCRAPE_COMPLETED, SCRAPE_FAILED
   VIDEO_DISCOVERED, VIDEO_SKIPPED, VIDEO_PROCESSING,
   VIDEO_UPLOADED, VIDEO_BLOCKED,
-  UPLOAD_VIA_DIRECT_URL, UPLOAD_VIA_LOCAL, UPLOAD_RETRY,
+  UPLOAD_VIA_ARCHIVE_ORG, UPLOAD_RETRY,
   CATALOG_CARD_WRITTEN
 
 Two call styles are provided:
@@ -32,18 +32,17 @@ log = get_logger(__name__)
 # ── Event catalogue ────────────────────────────────────────────────────────────
 
 class EventType(str, Enum):
-    SCRAPE_STARTED        = "SCRAPE_STARTED"
-    SCRAPE_COMPLETED      = "SCRAPE_COMPLETED"
-    SCRAPE_FAILED         = "SCRAPE_FAILED"
-    VIDEO_DISCOVERED      = "VIDEO_DISCOVERED"
-    VIDEO_SKIPPED         = "VIDEO_SKIPPED"
-    VIDEO_PROCESSING      = "VIDEO_PROCESSING"
-    VIDEO_UPLOADED        = "VIDEO_UPLOADED"
-    VIDEO_BLOCKED         = "VIDEO_BLOCKED"
-    UPLOAD_VIA_DIRECT_URL = "UPLOAD_VIA_DIRECT_URL"
-    UPLOAD_VIA_LOCAL      = "UPLOAD_VIA_LOCAL"
-    UPLOAD_RETRY          = "UPLOAD_RETRY"
-    CATALOG_CARD_WRITTEN  = "CATALOG_CARD_WRITTEN"
+    SCRAPE_STARTED          = "SCRAPE_STARTED"
+    SCRAPE_COMPLETED        = "SCRAPE_COMPLETED"
+    SCRAPE_FAILED           = "SCRAPE_FAILED"
+    VIDEO_DISCOVERED        = "VIDEO_DISCOVERED"
+    VIDEO_SKIPPED           = "VIDEO_SKIPPED"
+    VIDEO_PROCESSING        = "VIDEO_PROCESSING"
+    VIDEO_UPLOADED          = "VIDEO_UPLOADED"
+    VIDEO_BLOCKED           = "VIDEO_BLOCKED"
+    UPLOAD_VIA_ARCHIVE_ORG  = "UPLOAD_VIA_ARCHIVE_ORG"
+    UPLOAD_RETRY            = "UPLOAD_RETRY"
+    CATALOG_CARD_WRITTEN    = "CATALOG_CARD_WRITTEN"
 
 
 # ── Collection & cap settings ─────────────────────────────────────────────────

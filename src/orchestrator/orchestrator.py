@@ -3,23 +3,26 @@
 Video Orchestration Pipeline
 --------------------------------------------------------------
 Scrapes Dailymotion source channels via yt-dlp, deduplicates
-against a Firestore ledger, re-hosts each asset to a target
-Dailymotion channel (private), and writes a production catalog
-card to Firestore.
+against a Firestore ledger, re-hosts each asset to the Internet
+Archive (archive.org), and writes a production catalog card to
+Firestore with a direct HLS/MP4 stream URL for ExoPlayer.
 
-Strategy: attempts server-side direct-URL ingestion first
-(zero local I/O); falls back to yt-dlp download + multipart
-upload when the direct path fails.
+Upload strategy:
+  1. Download via yt-dlp to a local temp file (handles HLS, DASH, MP4).
+  2. PUT the file to Archive.org via the S3-compatible API.
+  3. Write a catalog card to Firestore `movies` collection with
+     the direct stream URL and Archive.org item identifier.
+
+Archive.org has no per-account upload rate limits. The MAX_DAILY_UPLOADS
+env var acts as a per-run courtesy cap to avoid flooding the service.
 """
 from __future__ import annotations
 
 import os
-import subprocess
-import sys
 import time
 import traceback
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -27,8 +30,6 @@ import requests
 import yt_dlp
 import firebase_admin
 from firebase_admin import credentials, firestore
-import dailymotion as dm_sdk
-from requests_toolbelt import MultipartEncoder
 
 from .utils.logger import bind_context, clear_context, get_logger
 from .utils.metrics import (
@@ -39,9 +40,7 @@ from .utils.metrics import (
     videos_uploaded,
 )
 from .retry_policy import (
-    BlockedVideoError,
     FailedVideoError,
-    RateLimitedError,
     send_to_dead_letter,
     video_upload_retry,
 )
@@ -53,7 +52,7 @@ from ..automation.resource_allocator import get_current_delay as _get_current_de
 
 log = get_logger(__name__)
 
-# ─── Config (all values sourced from environment variables) ───────────────────
+# ─── Config ───────────────────────────────────────────────────────────────────
 
 def _require(key: str) -> str:
     value = os.environ.get(key)
@@ -63,12 +62,18 @@ def _require(key: str) -> str:
 
 
 FIREBASE_CREDENTIALS_PATH = _require("FIREBASE_CREDENTIALS_PATH")
-DM_API_KEY                = _require("DM_API_KEY")
-DM_API_SECRET             = _require("DM_API_SECRET")
-DM_USERNAME               = _require("DM_USERNAME")
-DM_PASSWORD               = _require("DM_PASSWORD")
 
-# Populate this list with the source Dailymotion channel URLs to scrape.
+# Archive.org S3-like API credentials.
+# Obtain for free at: https://archive.org/account/s3.php
+# Anonymous uploads (no key) land in the test_collection and may be rate-limited.
+IA_ACCESS_KEY: str = os.environ.get("IA_ACCESS_KEY", "")
+IA_SECRET_KEY: str = os.environ.get("IA_SECRET_KEY", "")
+
+# Archive.org collection the uploaded items belong to.
+# "opensource_movies" is the standard public collection for freely redistributable video.
+IA_COLLECTION: str = os.environ.get("IA_COLLECTION", "opensource_movies")
+
+# Source channels to scrape.
 SOURCE_CHANNELS: list[str] = [
     "https://www.dailymotion.com/user/TheMorningShoot/videos",
     "https://www.dailymotion.com/user/Glacier.Motion/videos",
@@ -76,16 +81,16 @@ SOURCE_CHANNELS: list[str] = [
     "https://www.dailymotion.com/user/Velvet.Memories/videos",
 ]
 
-# Where the video is staged locally when the direct-URL path fails.
+# Local staging path for yt-dlp downloads before Archive.org upload.
 TMP_FILE = Path("/tmp/current_download.mp4")
 
-# Seconds to sleep between successive video operations (rate-limit courtesy).
-INTER_VIDEO_DELAY = 30
+# Courtesy inter-video delay (seconds). Archive.org has no hard rate limit,
+# but this prevents hammering their ingest queue.
+INTER_VIDEO_DELAY: int = int(os.environ.get("INTER_VIDEO_DELAY", "10"))
 
-# Proactive upload cap: stop before hitting the Dailymotion API ceiling.
-# Default 96 suits partner-tier accounts (~4 runs/day × 24 uploads/run).
-# Set to 15 for standard accounts. Override via env var.
-MAX_DAILY_UPLOADS: int = int(os.environ.get("MAX_DAILY_UPLOADS", "96"))
+# Maximum uploads per pipeline run. Not an API-enforced limit — acts as a
+# per-run cap to avoid flooding Archive.org's ingest queue on first run.
+MAX_DAILY_UPLOADS: int = int(os.environ.get("MAX_DAILY_UPLOADS", "50"))
 
 # ─── Firebase ─────────────────────────────────────────────────────────────────
 
@@ -108,7 +113,7 @@ def is_completed(db: firestore.Client, video_id: str) -> bool:
         firestore_latency_seconds.labels(operation="read").observe(time.perf_counter() - t0)
         return doc.exists and doc.to_dict().get("status") == "COMPLETED"
     except ResourceExhausted:
-        raise  # let run() catch and exit cleanly rather than silently skipping dedup
+        raise  # let run() catch and exit cleanly
 
 
 def set_ledger_status(
@@ -128,51 +133,85 @@ def set_ledger_status(
     firestore_latency_seconds.labels(operation="write").observe(time.perf_counter() - t0)
 
 
+def _best_thumbnail(thumbnails: list[dict], preferred_height: int) -> str:
+    """
+    Pick the thumbnail URL closest to preferred_height from a yt-dlp thumbnails list.
+    Falls back to the last entry (typically highest quality) if no match.
+    """
+    if not thumbnails:
+        return ""
+    by_height = sorted(
+        (t for t in thumbnails if t.get("url")),
+        key=lambda t: abs((t.get("height") or int(t.get("id", 0))) - preferred_height),
+    )
+    return by_height[0].get("url", "") if by_height else ""
+
+
 def write_movie_card(
     db: firestore.Client,
     *,
     title: str,
     description: str,
     category_id: str,
-    native_dailymotion_id: str,
-    private_id: str,
+    source_video_id: str,
+    archive_identifier: str,
+    stream_url: str,
+    embed_url: str,
+    thumbnail_url: str = "",
+    thumbnail_small_url: str = "",
+    duration_seconds: int = 0,
+    view_count: int = 0,
+    tags: list[str] | None = None,
+    upload_date: str = "",
 ) -> None:
+    """
+    Write a catalog card to the Firestore `movies` collection.
+
+    Playback fields:
+      stream_url          — direct MP4 URL, playable immediately in ExoPlayer
+      archive_identifier  — Archive.org item ID; HLS URL once derived:
+                            https://archive.org/download/{id}/{id}.mp4.m3u8
+      embed_url           — iframe embed for web players
+
+    Display fields (for Netflix-style UI):
+      thumbnail_url       — highest quality thumbnail (~1080p), use as hero/backdrop
+      thumbnail_small_url — medium thumbnail (~480p), use for card grid images
+      duration_seconds    — video length in seconds (format as "44 min" in the app)
+      view_count          — Dailymotion view count at time of ingestion
+      tags                — list of tags from the source video
+      upload_date         — original upload date as YYYYMMDD string
+    """
     t0 = time.perf_counter()
     db.collection("movies").add({
-        "title": title,
-        "description": description,
-        "category_id": category_id,
-        "native_dailymotion_id": native_dailymotion_id,
-        "private_id": private_id,
-        "created_at": firestore.SERVER_TIMESTAMP,
+        "title":               title,
+        "description":         description,
+        "category_id":         category_id,
+        "source_video_id":     source_video_id,
+        "archive_identifier":  archive_identifier,
+        "stream_url":          stream_url,
+        "embed_url":           embed_url,
+        "thumbnail_url":       thumbnail_url,
+        "thumbnail_small_url": thumbnail_small_url,
+        "duration_seconds":    duration_seconds,
+        "view_count":          view_count,
+        "tags":                tags or [],
+        "upload_date":         upload_date,
+        "created_at":          firestore.SERVER_TIMESTAMP,
     })
     firestore_latency_seconds.labels(operation="write").observe(time.perf_counter() - t0)
-    emit_event(db, EventType.CATALOG_CARD_WRITTEN, extra={"dm_id": native_dailymotion_id})
+    emit_event(db, EventType.CATALOG_CARD_WRITTEN, extra={"identifier": archive_identifier})
     log.info(
         "catalog_card_written",
         stage="catalog",
         status="COMPLETED",
-        dm_id=native_dailymotion_id,
+        archive_identifier=archive_identifier,
+        stream_url=stream_url,
+        thumbnail_url=thumbnail_url[:80] if thumbnail_url else "",
     )
-
-# ─── Dailymotion client ───────────────────────────────────────────────────────
-
-def build_dm_client() -> dm_sdk.Dailymotion:
-    client = dm_sdk.Dailymotion()
-    client.set_grant_type(
-        "password",
-        api_key=DM_API_KEY,
-        api_secret=DM_API_SECRET,
-        scope=["manage_videos"],
-        info={"username": DM_USERNAME, "password": DM_PASSWORD},
-    )
-    log.info("dm_client_ready", stage="scrape", status="IN_PROGRESS")
-    return client
 
 # ─── Scraping tier ────────────────────────────────────────────────────────────
 
 def _channel_label(channel_url: str) -> str:
-    """Extract the channel handle from a Dailymotion URL for use as a metric label."""
     parts = channel_url.rstrip("/").split("/")
     try:
         idx = parts.index("user")
@@ -182,10 +221,6 @@ def _channel_label(channel_url: str) -> str:
 
 
 def list_channel_videos(channel_url: str) -> list[dict]:
-    """
-    Extracts video metadata from a Dailymotion channel URL without loading
-    video payloads. Returns entry dicts with at minimum: id, url, title, description.
-    """
     ydl_opts = {
         "extract_flat": True,
         "quiet": True,
@@ -208,27 +243,45 @@ def list_channel_videos(channel_url: str) -> list[dict]:
     )
     return entries
 
-# ─── Download / streaming helpers ─────────────────────────────────────────────
+# ─── Metadata / download tier ─────────────────────────────────────────────────
 
 def _yt_dlp_bin() -> str:
+    import sys
     return str(Path(sys.executable).parent / "yt-dlp")
+
+
+def fetch_video_metadata(video_url: str) -> dict:
+    """
+    Fetch full video metadata (title, description, duration, …) via yt-dlp
+    without downloading any media.
+
+    Called when the flat channel listing returns an entry with a missing or
+    empty title — which is common for Dailymotion because extract_flat=True
+    only fetches the playlist index page, not each video's detail page.
+    """
+    ydl_opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "ignoreerrors": True,
+    }
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        info = ydl.extract_info(video_url, download=False)
+    return info or {}
 
 
 def download_video(video_url: str) -> bool:
     """
-    Disk-based fallback: downloads to TMP_FILE when streaming is unavailable.
-    Uses 'best' to select the highest-quality pre-muxed stream (no FFmpeg merge).
+    Download a video to TMP_FILE via yt-dlp.
+    Handles HLS, DASH, and direct MP4 sources transparently.
     """
     TMP_FILE.unlink(missing_ok=True)
-
     ydl_opts = {
-        "format": "best",   # pre-muxed; avoids FFmpeg merge for HLS sources
+        "format": "best",
         "outtmpl": str(TMP_FILE),
         "quiet": True,
         "no_warnings": True,
         "ignoreerrors": False,
     }
-
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         exit_code = ydl.download([video_url])
 
@@ -250,385 +303,116 @@ def download_video(video_url: str) -> bool:
         )
     return success
 
+# ─── Archive.org upload tier ──────────────────────────────────────────────────
 
-def _stream_to_upload_url(video_url: str, upload_url: str) -> str:
+def _ia_identifier(video_id: str) -> str:
     """
-    Zero-disk streaming pipeline:
-      yt-dlp (HLS → MPEG-TS via stdout)
-        | FFmpeg (remux to fragmented MP4 via stdout)
-          | requests-toolbelt MultipartEncoder (streaming multipart POST)
-
-    Fragmented MP4 (-movflags frag_keyframe+empty_moov) allows sequential
-    writing without seeking, so it can be streamed through a pipe.
-    MultipartEncoder streams the multipart body chunk-by-chunk without
-    buffering the entire video in memory.
-
-    Returns the Dailymotion file URL on success.
-    Raises RuntimeError if either subprocess exits non-zero.
+    Build a globally unique Archive.org item identifier.
+    IA identifiers: 1–100 chars, alphanumeric plus hyphens/underscores, must start
+    with a letter or digit, no spaces.
     """
-    yt_dlp_proc = subprocess.Popen(
-        [
-            _yt_dlp_bin(),
-            "--quiet", "--no-warnings",
-            "--format", "best",
-            "--hls-use-mpegts",   # emit HLS segments sequentially as MPEG-TS
-            "--output", "-",       # write to stdout
-            video_url,
-        ],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
+    safe = "".join(c if c.isalnum() or c in "-_" else "-" for c in video_id.lower())
+    return f"zedmora-{safe}"
+
+
+def upload_to_archive_org(video_id: str, title: str, description: str) -> dict:
+    """
+    Upload TMP_FILE to Archive.org using the S3-compatible PUT API.
+
+    The item identifier is deterministic: zedmora-{video_id}.
+    x-archive-auto-make-bucket=1 creates the item if it doesn't already exist.
+    x-archive-queue-derive=1 queues the HLS/thumbnail derivative jobs after ingest.
+
+    Returns a dict with:
+      identifier  — Archive.org item ID
+      stream_url  — direct MP4 download URL (available immediately)
+      embed_url   — iframe embed URL for web players
+      filename    — uploaded filename
+
+    HLS is generated asynchronously by Archive.org (usually 1–12 hours post-upload).
+    HLS URL once available: https://archive.org/download/{identifier}/{identifier}.mp4.m3u8
+    """
+    identifier = _ia_identifier(video_id)
+    filename   = f"{video_id}.mp4"
+    size       = TMP_FILE.stat().st_size
+
+    headers: dict[str, str] = {
+        "Content-Type":               "video/mp4",
+        "Content-Length":             str(size),
+        "x-archive-auto-make-bucket": "1",
+        "x-archive-queue-derive":     "1",
+        "x-archive-meta-title":       title[:500],
+        "x-archive-meta-description": (description or title)[:1000],
+        "x-archive-meta-mediatype":   "movies",
+        "x-archive-meta-collection":  IA_COLLECTION,
+        "x-archive-meta-subject":     "zedmora;streaming;shortfilm",
+        "x-archive-meta-licenseurl":  "https://creativecommons.org/licenses/by/4.0/",
+    }
+    if IA_ACCESS_KEY and IA_SECRET_KEY:
+        headers["Authorization"] = f"LOW {IA_ACCESS_KEY}:{IA_SECRET_KEY}"
+
+    upload_url = f"https://s3.us.archive.org/{identifier}/{filename}"
+    log.info(
+        "archive_upload_starting",
+        stage="upload",
+        identifier=identifier,
+        size_mb=round(size / 1e6, 1),
+        url=upload_url,
     )
 
-    ffmpeg_proc = subprocess.Popen(
-        [
-            "ffmpeg",
-            "-loglevel", "error",
-            "-i", "pipe:0",                        # read MPEG-TS from yt-dlp
-            "-c", "copy",                          # no re-encode
-            "-f", "mp4",
-            "-movflags", "frag_keyframe+empty_moov",  # streamable fragmented MP4
-            "pipe:1",                              # write to stdout
-        ],
-        stdin=yt_dlp_proc.stdout,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-    )
-    # Let yt_dlp receive SIGPIPE if FFmpeg exits early
-    yt_dlp_proc.stdout.close()  # type: ignore[union-attr]
-
-    try:
-        encoder = MultipartEncoder(
-            fields={"file": ("video.mp4", ffmpeg_proc.stdout, "video/mp4")}
-        )
-        resp = requests.post(
-            upload_url,
-            data=encoder,
-            headers={"Content-Type": encoder.content_type},
-            timeout=3600,
-        )
-    finally:
-        # Always drain and wait — avoids zombie processes
-        try:
-            ffmpeg_proc.stdout.close()  # type: ignore[union-attr]
-        except Exception:
-            pass
-        ffmpeg_rc  = ffmpeg_proc.wait()
-        yt_dlp_rc  = yt_dlp_proc.wait()
-
-    if yt_dlp_rc != 0:
-        raise RuntimeError(f"yt-dlp stream process exited {yt_dlp_rc}")
-    if ffmpeg_rc != 0:
-        raise RuntimeError(f"FFmpeg remux process exited {ffmpeg_rc}")
-
-    resp.raise_for_status()
-    file_url = resp.json().get("url")
-    if not file_url:
-        raise RuntimeError(f"Upload endpoint returned no file URL: {resp.text[:300]}")
-    return file_url
-
-
-# ─── Upload tier ──────────────────────────────────────────────────────────────
-
-_VIDEO_FIELDS = "id,private_id,title,status,channel"
-
-_BASE_VIDEO_PARAMS = {
-    "channel": "shortfilms",
-    "published": "1",
-    "private": "1",
-    "fields": _VIDEO_FIELDS,
-}
-
-
-def _commit_video(client: dm_sdk.Dailymotion, url: str, title: str) -> dict:
-    return client.post("/me/videos", {**_BASE_VIDEO_PARAMS, "url": url, "title": title})
-
-
-def upload_via_direct_url(
-    client: dm_sdk.Dailymotion,
-    source_url: str,
-    title: str,
-) -> dict | None:
-    """
-    Server-side ingestion: passes the source URL to Dailymotion so their
-    infrastructure pulls the file — no local bandwidth or disk consumed.
-    Requires partner-tier API access on the destination account.
-
-    Re-raises RateLimitedError immediately so the circuit breaker can fire
-    without wasting time on a stream that will also be rejected.
-    """
-    try:
-        resp = _commit_video(client, source_url, title)
-        if isinstance(resp, dict) and resp.get("id"):
-            videos_uploaded.labels(strategy="direct_url").inc()
-            emit(EventType.UPLOAD_VIA_DIRECT_URL)
-            log.info("upload_direct_url_ok", stage="upload", status="COMPLETED")
-            return resp
-    except Exception as exc:
-        if _is_rate_limited(exc):
-            raise RateLimitedError(str(exc)) from exc
-        log.debug("upload_direct_url_rejected", stage="upload", reason=str(exc))
-    return None
-
-
-def upload_via_stream(client: dm_sdk.Dailymotion, source_url: str, title: str) -> dict:
-    """
-    Zero-disk streaming upload: yt-dlp | FFmpeg | multipart POST, all via pipes.
-    Falls through to upload_via_local_file if the stream pipeline fails.
-    """
-    slot = client.get("/file/upload")
-    upload_url = (slot or {}).get("upload_url")
-    if not upload_url:
-        raise RuntimeError(f"Dailymotion /file/upload returned no upload_url: {slot}")
-
-    log.info("upload_stream_starting", stage="upload", source_url=source_url)
-    file_url = _stream_to_upload_url(source_url, upload_url)
-
-    result = _commit_video(client, file_url, title)
-    if not isinstance(result, dict) or not result.get("id"):
-        raise RuntimeError(f"Video commit returned unexpected response: {result}")
-
-    videos_uploaded.labels(strategy="stream").inc()
-    emit(EventType.UPLOAD_VIA_LOCAL)   # reuse LOCAL event — same commit path
-    log.info("upload_stream_ok", stage="upload", status="COMPLETED")
-    return result
-
-
-def upload_via_local_file(client: dm_sdk.Dailymotion, title: str) -> dict:
-    """
-    Disk-based fallback upload used when the streaming pipeline fails.
-    Reads TMP_FILE (written by download_video) and posts as multipart.
-    """
-    slot = client.get("/file/upload")
-    upload_url = (slot or {}).get("upload_url")
-    if not upload_url:
-        raise RuntimeError(f"Dailymotion /file/upload returned no upload_url: {slot}")
-
-    log.info("upload_local_posting", stage="upload", file=TMP_FILE.name)
     with TMP_FILE.open("rb") as fh:
-        resp = requests.post(
-            upload_url,
-            files={"file": (TMP_FILE.name, fh, "video/mp4")},
-            timeout=3600,
-        )
-    resp.raise_for_status()
-    file_url = resp.json().get("url")
-    if not file_url:
-        raise RuntimeError(f"Upload endpoint returned no file URL: {resp.text[:300]}")
+        resp = requests.put(upload_url, data=fh, headers=headers, timeout=3600)
 
-    result = _commit_video(client, file_url, title)
-    if not isinstance(result, dict) or not result.get("id"):
-        raise RuntimeError(f"Video commit returned unexpected response: {result}")
-
-    videos_uploaded.labels(strategy="local").inc()
-    emit(EventType.UPLOAD_VIA_LOCAL)
-    log.info("upload_local_ok", stage="upload", status="COMPLETED")
-    return result
-
-
-def upload_video(
-    client: dm_sdk.Dailymotion,
-    source_url: str,
-    title: str,
-) -> dict:
-    """
-    Upload strategy (in priority order):
-      1. Direct-URL ingestion — Dailymotion pulls from source (zero local I/O).
-      2. Streaming pipeline  — yt-dlp | FFmpeg | multipart POST (no temp file).
-      3. Disk fallback       — download to TMP_FILE then POST (most compatible).
-    """
-    result = upload_via_direct_url(client, source_url, title)
-    if result:
-        return result
-
-    log.info("upload_fallback_to_stream", stage="upload", reason="direct_url_unavailable")
-    try:
-        return upload_via_stream(client, source_url, title)
-    except Exception as exc:
-        if _is_rate_limited(exc):
-            raise RateLimitedError(str(exc)) from exc
-        log.warning(
-            "upload_stream_failed_falling_back_to_disk",
-            stage="upload",
-            reason=str(exc)[:200],
+    if resp.status_code not in (200, 201):
+        raise RuntimeError(
+            f"Archive.org upload failed: HTTP {resp.status_code} — {resp.text[:400]}"
         )
 
-    log.info("upload_fallback_to_disk", stage="upload", reason="stream_pipeline_failed")
-    if not download_video(source_url):
-        raise RuntimeError("yt-dlp download failed or produced an empty file.")
-    return upload_via_local_file(client, title)
-
-# ─── Dynamic upload budget ────────────────────────────────────────────────────
-
-def fetch_dm_account_constraints(client: dm_sdk.Dailymotion) -> dict:
-    """
-    Query GET /me?fields=limits,partner for the authenticated account.
-
-    The Dailymotion API exposes only per-video media constraints — NOT a daily
-    upload count limit.  The `limits` object currently contains:
-        video_duration  (int, seconds)  — maximum length per upload
-        video_size      (int, bytes)    — maximum file size per upload
-
-    A separate `partner` boolean indicates account tier.
-
-    Daily upload count limits are enforced server-side but are not surfaced
-    via this endpoint; MAX_DAILY_UPLOADS (env var) is the authoritative cap.
-
-    Returns a dict with keys: video_duration_secs, video_size_bytes, is_partner.
-    """
-    defaults = {"video_duration_secs": 7200, "video_size_bytes": 4_294_967_296, "is_partner": False}
-    try:
-        resp = client.get("/me", {"fields": "limits,partner"})
-        limits = (resp or {}).get("limits") or {}
-        defaults["video_duration_secs"] = int(limits.get("video_duration", defaults["video_duration_secs"]))
-        defaults["video_size_bytes"]    = int(limits.get("video_size",     defaults["video_size_bytes"]))
-        defaults["is_partner"]          = bool((resp or {}).get("partner", False))
-        log.info(
-            "dm_account_constraints_fetched",
-            stage="catalog",
-            video_duration_limit_secs=defaults["video_duration_secs"],
-            video_size_limit_bytes=defaults["video_size_bytes"],
-            is_partner=defaults["is_partner"],
-            note="Daily upload count limit is NOT exposed by the Dailymotion API; MAX_DAILY_UPLOADS env var is authoritative.",
-        )
-    except Exception as exc:
-        log.warning(
-            "dm_account_constraints_fetch_failed",
-            stage="catalog",
-            reason=str(exc)[:200],
-            fallback=defaults,
-        )
-    return defaults
-
-
-def count_uploads_last_24h(db: firestore.Client) -> int:
-    """
-    Count VIDEO_UPLOADED events in activity_log within the past 24 hours.
-
-    Uses server_ts (Firestore native timestamp) for accurate time comparison.
-    Falls back to 0 on query failure — the circuit breaker still applies in that case.
-
-    NOTE: Requires a composite Firestore index on activity_log:
-      event_type ASC, server_ts ASC
-    Firestore will surface a URL to create the index in the error message if absent.
-    """
-    from google.cloud.firestore_v1.base_query import FieldFilter
-    cutoff = datetime.now(tz=timezone.utc) - timedelta(hours=24)
-    try:
-        docs = (
-            db.collection("activity_log")
-            .where(filter=FieldFilter("event_type", "==", "VIDEO_UPLOADED"))
-            .where(filter=FieldFilter("server_ts", ">=", cutoff))
-            .stream()
-        )
-        count = sum(1 for _ in docs)
-        log.info(
-            "uploads_last_24h_counted",
-            stage="catalog",
-            uploads_last_24h=count,
-            since=cutoff.isoformat(),
-        )
-        return count
-    except Exception as exc:
-        log.warning(
-            "uploads_last_24h_count_failed",
-            stage="catalog",
-            reason=str(exc)[:300],
-            fallback=0,
-        )
-        return 0
-
-
-def calculate_upload_budget(
-    client: dm_sdk.Dailymotion,
-    db: firestore.Client,
-) -> tuple[int, int, int]:
-    """
-    Compute safe upload capacity for this run.
-
-    The Dailymotion API does not expose a daily upload count limit, so
-    MAX_DAILY_UPLOADS (env var, default 15) is the authoritative ceiling.
-    The 24-hour Firestore lookback provides consumption across all prior runs
-    in the same rolling window, so each of the four daily timer ticks receives
-    only its fair share of the budget.
-
-    Returns (budget, effective_limit, uploads_done):
-      budget         = max(0, effective_limit - uploads_done)
-      effective_limit = MAX_DAILY_UPLOADS (the daily cap set in app-pipeline.env)
-      uploads_done   = VIDEO_UPLOADED events in activity_log over the last 24 hours
-    """
-    fetch_dm_account_constraints(client)   # log per-video limits and partner tier
-    effective_limit = MAX_DAILY_UPLOADS
-    uploads_done    = count_uploads_last_24h(db)
-    budget          = max(0, effective_limit - uploads_done)
+    stream_url = f"https://archive.org/download/{identifier}/{filename}"
+    embed_url  = f"https://archive.org/embed/{identifier}"
 
     log.info(
-        "upload_budget_calculated",
-        stage="catalog",
-        effective_limit=effective_limit,
-        uploads_last_24h=uploads_done,
-        remaining_budget=budget,
+        "archive_upload_ok",
+        stage="upload",
+        status="COMPLETED",
+        identifier=identifier,
+        stream_url=stream_url,
     )
-    return budget, effective_limit, uploads_done
-
-
-# ─── Per-video pipeline orchestration ────────────────────────────────────────
-
-_COPYRIGHT_KEYWORDS  = frozenset({"copyright", "content_owner", "blocked", "dmca", "takedown"})
-_RATE_LIMIT_KEYWORDS = frozenset({"rate limit", "rate_limit", "slow down", "upload rate"})
-
-
-def _is_blocked(exc: BaseException) -> bool:
-    return any(kw in str(exc).lower() for kw in _COPYRIGHT_KEYWORDS)
-
-
-def _is_rate_limited(exc: BaseException) -> bool:
-    return any(kw in str(exc).lower() for kw in _RATE_LIMIT_KEYWORDS)
+    return {
+        "identifier": identifier,
+        "stream_url": stream_url,
+        "embed_url":  embed_url,
+        "filename":   filename,
+    }
 
 
 @video_upload_retry
-def _attempt_upload(
-    client: dm_sdk.Dailymotion,
-    source_url: str,
-    title: str,
-) -> dict:
+def _attempt_archive_upload(video_id: str, title: str, description: str) -> dict:
     """
-    Single upload attempt decorated with the tenacity retry policy.
-
-    Exception routing:
-      BlockedVideoError  — permanent rights block; no retry, no dead-letter.
-      RateLimitedError   — API quota exceeded; propagates immediately to trigger
-                           the circuit breaker in process_video / run().
-      FailedVideoError   — transient error; retried up to MAX_ATTEMPTS times.
+    Upload attempt decorated with the tenacity retry policy.
+    All exceptions are wrapped as FailedVideoError (transient, eligible for retry).
     """
     try:
-        return upload_video(client, source_url, title)
-    except RateLimitedError:
-        raise  # pass through; not subject to retry
+        return upload_to_archive_org(video_id, title, description)
     except Exception as exc:
-        if _is_blocked(exc):
-            raise BlockedVideoError(str(exc)) from exc
-        if _is_rate_limited(exc):
-            raise RateLimitedError(str(exc)) from exc
         raise FailedVideoError(str(exc)) from exc
 
+# ─── Per-video pipeline orchestration ─────────────────────────────────────────
 
 def process_video(
     db: firestore.Client,
-    client: dm_sdk.Dailymotion,
     entry: dict,
     _predictor: Any | None = None,
 ) -> bool:
     """
-    Validate, deduplicate, upload, and catalog a single video entry.
+    Validate, deduplicate, download, upload, and catalog a single video entry.
 
     Returns True if the video was successfully uploaded, False for all other
-    outcomes (skip, block, failure). Raises RateLimitedError to the caller
-    when the Dailymotion upload quota is exceeded — the caller is responsible
-    for breaking the processing loop and exiting cleanly.
+    outcomes (skip, block, failure).
     """
     video_id    = entry.get("id") or ""
     video_url   = entry.get("url") or entry.get("webpage_url") or ""
-    title       = (entry.get("title") or "Untitled").strip()
+    title       = (entry.get("title") or "").strip()
     description = (entry.get("description") or "").strip()
 
     if not video_id or not video_url:
@@ -658,29 +442,75 @@ def process_video(
         emit_event(db, EventType.VIDEO_SKIPPED, video_id=video_id, extra={"reason": "already_completed"})
         return False
 
+    # ── Enrich metadata via individual video page ─────────────────────────────
+    # extract_flat=True only fetches the channel index — no title, description,
+    # thumbnails, or view counts. We fetch each video's page for every video we
+    # actually process (already past the dedup check, so this is a bounded set).
+    log.info("video_metadata_fetch", video_id=video_id, stage="scrape")
+    meta = fetch_video_metadata(video_url)
+
+    if not title:
+        title = (meta.get("title") or "Untitled").strip()
+    if not description:
+        description = (meta.get("description") or "").strip()
+
+    thumbnails          = meta.get("thumbnails") or []
+    thumbnail_url       = _best_thumbnail(thumbnails, preferred_height=1080)
+    thumbnail_small_url = _best_thumbnail(thumbnails, preferred_height=480)
+    duration_seconds    = int(meta.get("duration") or 0)
+    view_count          = int(meta.get("view_count") or 0)
+    tags                = [str(t) for t in (meta.get("tags") or [])][:20]
+    upload_date         = str(meta.get("upload_date") or "")
+
+    log.info(
+        "video_metadata_fetched",
+        video_id=video_id,
+        stage="scrape",
+        title=title[:80],
+        duration_seconds=duration_seconds,
+        thumbnail_ok=bool(thumbnail_url),
+    )
+
     emit_event(db, EventType.VIDEO_PROCESSING, video_id=video_id)
     log.info("video_start", video_id=video_id, stage="upload", status="IN_PROGRESS")
     set_ledger_status(db, video_id, "IN_PROGRESS")
 
     try:
+        # ── Step 1: download ─────────────────────────────────────────────────
+        if not download_video(video_url):
+            raise FailedVideoError("yt-dlp download failed or produced an empty file.")
+
+        # ── Step 2: upload to Archive.org ────────────────────────────────────
         t_upload = time.perf_counter()
-        resp = _attempt_upload(client, video_url, title)
+        archive_result = _attempt_archive_upload(video_id, title, description)
         duration = time.perf_counter() - t_upload
         upload_duration_seconds.observe(duration)
 
-        dm_id      = resp["id"]
-        private_id = resp.get("private_id") or ""
-
-        emit_event(db, EventType.VIDEO_UPLOADED, video_id=video_id, extra={"dm_id": dm_id})
+        # ── Step 3: write Firestore catalog card ─────────────────────────────
+        emit_event(
+            db, EventType.VIDEO_UPLOADED,
+            video_id=video_id,
+            extra={"identifier": archive_result["identifier"]},
+        )
         write_movie_card(
             db,
             title=title,
             description=description,
             category_id="shortfilms",
-            native_dailymotion_id=dm_id,
-            private_id=private_id,
+            source_video_id=video_id,
+            archive_identifier=archive_result["identifier"],
+            stream_url=archive_result["stream_url"],
+            embed_url=archive_result["embed_url"],
+            thumbnail_url=thumbnail_url,
+            thumbnail_small_url=thumbnail_small_url,
+            duration_seconds=duration_seconds,
+            view_count=view_count,
+            tags=tags,
+            upload_date=upload_date,
         )
 
+        videos_uploaded.labels(strategy="archive_org").inc()
+        emit(EventType.UPLOAD_VIA_ARCHIVE_ORG)
         set_ledger_status(db, video_id, "COMPLETED")
         log.info(
             "video_done",
@@ -688,47 +518,10 @@ def process_video(
             stage="catalog",
             status="COMPLETED",
             duration=round(duration, 3),
-            dm_id=dm_id,
+            archive_identifier=archive_result["identifier"],
+            stream_url=archive_result["stream_url"],
         )
         return True
-
-    except RateLimitedError as exc:
-        # ── Circuit breaker ───────────────────────────────────────────────────
-        # Mark this video as RATE_LIMITED (not FAILED — it was not a code error).
-        # Do NOT dead-letter it; the next scheduled run will retry it normally.
-        # Re-raise so run() can break the loop and exit with code 0.
-        set_ledger_status(db, video_id, "RATE_LIMITED", error=str(exc))
-        emit_event(db, EventType.VIDEO_SKIPPED, video_id=video_id, extra={"reason": "rate_limited"})
-        log.warning(
-            "video_rate_limited_circuit_open",
-            video_id=video_id,
-            stage="upload",
-            status="RATE_LIMITED",
-            error=str(exc),
-            remediation_hint=(
-                "Dailymotion upload quota reached. Pipeline halting cleanly. "
-                "Remaining videos will be processed in the next scheduled run. "
-                "Check MAX_DAILY_UPLOADS env var or contact Dailymotion support "
-                "to raise account limits."
-            ),
-        )
-        raise  # propagate to run() — do NOT dead-letter
-
-    except BlockedVideoError as exc:
-        err_text = str(exc)
-        set_ledger_status(db, video_id, "BLOCKED", error=err_text)
-        videos_blocked_or_failed.labels(error_type="BLOCKED").inc()
-        emit_event(db, EventType.VIDEO_BLOCKED, video_id=video_id)
-        log.error(
-            "video_blocked_no_retry",
-            video_id=video_id,
-            stage="upload",
-            status="BLOCKED",
-            error_type="BLOCKED",
-            stack_trace=traceback.format_exc(),
-            remediation_hint="Manual rights review required before this video can be uploaded.",
-        )
-        return False
 
     except FailedVideoError as exc:
         err_text = traceback.format_exc()
@@ -744,7 +537,7 @@ def process_video(
             stack_trace=err_text,
             remediation_hint=(
                 "All retry attempts exhausted. Entry written to `failed_videos`. "
-                "Check Dailymotion API connectivity and source video availability."
+                "Check Archive.org API connectivity and source video availability."
             ),
         )
         return False
@@ -760,39 +553,26 @@ def run() -> None:
         return
 
     if os.environ.get("SKIP_HEALTH_SERVER", "").lower() not in {"1", "true", "yes"}:
-        _start_health_server()  # non-blocking daemon thread on port 8888
+        _start_health_server()
     bind_context(operation_id=str(uuid.uuid4()))
 
-    db     = get_firestore_client()
-    client = build_dm_client()
+    db = get_firestore_client()
     _configure_events(db)
     _start_alert_scheduler(db)
 
-    # ── Dynamic upload budget (queried once before any scraping begins) ───────
-    upload_budget, account_limit, uploads_done = calculate_upload_budget(client, db)
+    log.info(
+        "pipeline_starting",
+        stage="catalog",
+        upload_destination="archive.org",
+        collection=IA_COLLECTION,
+        max_uploads_this_run=MAX_DAILY_UPLOADS,
+        authenticated=bool(IA_ACCESS_KEY and IA_SECRET_KEY),
+    )
+
     emit_event(db, EventType.SCRAPE_STARTED, extra={
-        "phase": "quota_check",
-        "calculated_safe_slots": str(upload_budget),
-        "account_limit": str(account_limit),
-        "uploads_last_24h": str(uploads_done),
+        "destination": "archive.org",
+        "max_uploads": str(MAX_DAILY_UPLOADS),
     })
-    if upload_budget <= 0:
-        log.warning(
-            "pipeline_quota_exhausted",
-            stage="catalog",
-            status="QUOTA_EXHAUSTED",
-            account_limit=account_limit,
-            uploads_last_24h=uploads_done,
-            remaining_budget=0,
-            remediation_hint=(
-                "Daily upload quota already consumed in the last 24 hours. "
-                "Pipeline exiting cleanly — systemd will not report a crash. "
-                "Processing will resume automatically in the next scheduled run."
-            ),
-        )
-        TMP_FILE.unlink(missing_ok=True)
-        clear_context()
-        return
 
     successful_uploads = 0
 
@@ -800,6 +580,7 @@ def run() -> None:
         channel = _channel_label(channel_url)
         log.info("channel_start", stage="scrape", status="IN_PROGRESS", channel_url=channel_url)
         emit_event(db, EventType.SCRAPE_STARTED, channel=channel)
+
         try:
             entries = list_channel_videos(channel_url)
             emit_event(db, EventType.SCRAPE_COMPLETED, channel=channel, extra={"count": str(len(entries))})
@@ -817,82 +598,52 @@ def run() -> None:
             )
             continue
 
-        # ML predictor disabled: extract_flat yt-dlp entries have duration=0 and
-        # filesize=0, which land inside the synthetic duplicate archetype range and
-        # produce 100% false-positives. Firestore ingestion_ledger is authoritative.
+        # ML predictor disabled: extract_flat gives duration=0/filesize=0 which
+        # land inside the synthetic duplicate archetype range → 100% false positives.
         _predictor = None
-        rate_limited = False
 
         for i, entry in enumerate(entries, start=1):
-            # ── Proactive upload cap (uses dynamic budget, not static constant) ─
-            if successful_uploads >= upload_budget:
+            if successful_uploads >= MAX_DAILY_UPLOADS:
                 log.warning(
-                    "pipeline_upload_cap_reached",
+                    "pipeline_run_cap_reached",
                     stage="upload",
                     successful_uploads=successful_uploads,
-                    upload_budget=upload_budget,
-                    account_limit=account_limit,
-                    uploads_last_24h=uploads_done,
+                    max_uploads=MAX_DAILY_UPLOADS,
                     remediation_hint=(
-                        f"Reached dynamic upload budget ({upload_budget} slots). "
-                        "Stopping proactively to stay within Dailymotion quota. "
-                        "Adjust MAX_DAILY_UPLOADS in app-pipeline.env if needed."
+                        f"Reached per-run cap of {MAX_DAILY_UPLOADS} uploads. "
+                        "Increase MAX_DAILY_UPLOADS in app-pipeline.env if needed."
                     ),
                 )
-                rate_limited = True
                 break
 
             log.info("video_queue", stage="scrape", index=i, total=len(entries))
             try:
-                uploaded = process_video(db, client, entry, _predictor=_predictor)
+                uploaded = process_video(db, entry, _predictor=_predictor)
                 if uploaded:
                     successful_uploads += 1
-            except RateLimitedError:
-                # ── Circuit breaker triggered ─────────────────────────────────
-                # process_video already updated the ledger and emitted an event.
-                # Break both loops and exit cleanly — systemd must not see a crash.
-                log.warning(
-                    "pipeline_rate_limit_circuit_open",
-                    stage="upload",
-                    successful_uploads=successful_uploads,
-                    remediation_hint=(
-                        "Dailymotion upload rate limit hit. Pipeline halting after "
-                        f"{successful_uploads} upload(s) this pass. "
-                        "Remaining videos will be retried in the next scheduled run."
-                    ),
-                )
-                rate_limited = True
-                break
             except Exception as exc:
                 from google.api_core.exceptions import ResourceExhausted
                 if isinstance(exc, ResourceExhausted):
-                    # Firestore daily read quota exhausted — exit cleanly so
-                    # systemd does not record a crash. Quota resets at midnight
-                    # Pacific; the next scheduled run will proceed normally.
                     log.warning(
                         "pipeline_firestore_quota_exhausted",
                         stage="upload",
                         successful_uploads=successful_uploads,
                         remediation_hint=(
                             "Firestore daily read quota exceeded. Pipeline exiting cleanly. "
-                            "Quota resets at midnight Pacific time. Consider upgrading to "
-                            "the Blaze plan to remove the 50K reads/day limit."
+                            "Quota resets at midnight Pacific. Consider upgrading to Blaze plan."
                         ),
                     )
-                    rate_limited = True
                     break
-                raise  # any other unexpected exception still surfaces
+                raise
 
             time.sleep(_get_current_delay(db))
-
-        if rate_limited:
-            break  # exit channel loop; no point scraping further channels
 
     log.info(
         "pipeline_complete",
         stage="catalog",
         status="COMPLETED",
         successful_uploads=successful_uploads,
+        destination="archive.org",
     )
     clear_context()
 
