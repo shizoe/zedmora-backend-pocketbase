@@ -13,8 +13,9 @@ Upload strategy:
   3. Write a catalog card to Firestore `movies` collection with
      the direct stream URL and Archive.org item identifier.
 
-Archive.org has no per-account upload rate limits. The MAX_DAILY_UPLOADS
-env var acts as a per-run courtesy cap to avoid flooding the service.
+Archive.org enforces per-account rate limits via HTTP 503 SlowDown responses.
+The MAX_DAILY_UPLOADS env var caps uploads per run; INTER_VIDEO_DELAY adds a
+courtesy pause between successive uploads to stay within Archive.org limits.
 """
 from __future__ import annotations
 
@@ -40,6 +41,7 @@ from .utils.metrics import (
     videos_uploaded,
 )
 from .retry_policy import (
+    ArchiveRateLimitError,
     FailedVideoError,
     send_to_dead_letter,
     video_upload_retry,
@@ -390,12 +392,17 @@ def upload_to_archive_org(video_id: str, title: str, description: str) -> dict:
 def _attempt_archive_upload(video_id: str, title: str, description: str) -> dict:
     """
     Upload attempt decorated with the tenacity retry policy.
-    All exceptions are wrapped as FailedVideoError (transient, eligible for retry).
+
+    SlowDown (HTTP 503) → ArchiveRateLimitError → 5-minute cooldown before retry.
+    All other failures  → FailedVideoError      → short exponential backoff.
     """
     try:
         return upload_to_archive_org(video_id, title, description)
     except Exception as exc:
-        raise FailedVideoError(str(exc)) from exc
+        msg = str(exc)
+        if "SlowDown" in msg or ("503" in msg and "reduce your request rate" in msg.lower()):
+            raise ArchiveRateLimitError(msg) from exc
+        raise FailedVideoError(msg) from exc
 
 # ─── Per-video pipeline orchestration ─────────────────────────────────────────
 

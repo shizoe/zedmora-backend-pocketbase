@@ -1,39 +1,24 @@
-import { useState, useEffect } from 'react'
-import {
-  collection, query, orderBy, limit, onSnapshot,
-  type QuerySnapshot, type DocumentData,
-} from 'firebase/firestore'
-import { db } from '@/lib/firebase'
+import { useQuery } from '@tanstack/react-query'
 import type { FailedVideo } from '@/types'
 
+async function fetchErrors(limit: number): Promise<FailedVideo[]> {
+  const res = await fetch(`/api/errors?limit=${limit}`)
+  if (!res.ok) throw new Error(`Errors fetch failed: ${res.status}`)
+  return res.json()
+}
+
+/** Dead-letter failed videos — fetched from the server-side API (no Firestore client reads). */
 export function useFailedVideos(limitCount = 200) {
-  const [videos,  setVideos]  = useState<FailedVideo[]>([])
-  const [loading, setLoading] = useState(true)
-  const [error,   setError]   = useState<Error | null>(null)
+  const { data, isPending, isError } = useQuery({
+    queryKey:        ['failed-videos', limitCount],
+    queryFn:         () => fetchErrors(limitCount),
+    staleTime:       30_000,
+    refetchInterval: 30_000,
+  })
 
-  useEffect(() => {
-    const q = query(
-      collection(db, 'failed_videos'),
-      orderBy('failed_at', 'desc'),
-      limit(limitCount),
-    )
-
-    const unsub = onSnapshot(
-      q,
-      (snap: QuerySnapshot<DocumentData>) => {
-        setVideos(
-          snap.docs.map(d => ({ video_id: d.id, ...d.data() } as FailedVideo)),
-        )
-        setLoading(false)
-      },
-      (err: Error) => {
-        setError(err)
-        setLoading(false)
-      },
-    )
-
-    return unsub
-  }, [limitCount])
-
-  return { videos, loading, error }
+  return {
+    videos:  data ?? [],
+    loading: isPending,
+    error:   isError ? new Error('Failed to load error log') : null,
+  }
 }

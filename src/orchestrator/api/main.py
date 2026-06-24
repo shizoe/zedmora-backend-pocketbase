@@ -30,6 +30,7 @@ from fastapi import Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
+from google.api_core.exceptions import ResourceExhausted as _QuotaExceeded
 
 from .health import app  # extend the existing FastAPI instance in-place
 
@@ -122,10 +123,17 @@ async def get_stats() -> dict[str, Any]:
         }
 
     since = (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat()
-    events = [
-        d.to_dict()
-        for d in db.collection("activity_log").where("timestamp", ">=", since).stream()
-    ]
+    try:
+        events = [
+            d.to_dict()
+            for d in db.collection("activity_log").where("timestamp", ">=", since).stream()
+        ]
+    except _QuotaExceeded:
+        return {
+            "uploads_24h": 0, "blocked_24h": 0, "failed_24h": 0,
+            "success_rate": 0.0, "uploads_per_hour": 0.0,
+            "total_events": 0, "error": "quota_exceeded",
+        }
 
     uploads = sum(1 for e in events if e.get("event_type") == "VIDEO_UPLOADED")
     blocked  = sum(1 for e in events if e.get("event_type") == "VIDEO_BLOCKED")
@@ -154,24 +162,28 @@ async def get_channels() -> list[dict[str, Any]]:
     since = (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat()
     channels: dict[str, dict[str, Any]] = {}
 
-    for doc in db.collection("activity_log").where("timestamp", ">=", since).stream():
-        e  = doc.to_dict()
-        ch = e.get("channel") or "unknown"
-        if ch not in channels:
-            channels[ch] = {
-                "channel": ch, "scrapes": 0, "uploads": 0,
-                "blocked": 0, "last_event": "",
-            }
-        et = e.get("event_type", "")
-        if et == "SCRAPE_COMPLETED":
-            channels[ch]["scrapes"] += 1
-        elif et == "VIDEO_UPLOADED":
-            channels[ch]["uploads"] += 1
-        elif et == "VIDEO_BLOCKED":
-            channels[ch]["blocked"] += 1
-        ts = e.get("timestamp", "")
-        if ts > channels[ch]["last_event"]:
-            channels[ch]["last_event"] = ts
+    try:
+        docs = db.collection("activity_log").where("timestamp", ">=", since).stream()
+        for doc in docs:
+            e  = doc.to_dict()
+            ch = e.get("channel") or "unknown"
+            if ch not in channels:
+                channels[ch] = {
+                    "channel": ch, "scrapes": 0, "uploads": 0,
+                    "blocked": 0, "last_event": "",
+                }
+            et = e.get("event_type", "")
+            if et == "SCRAPE_COMPLETED":
+                channels[ch]["scrapes"] += 1
+            elif et == "VIDEO_UPLOADED":
+                channels[ch]["uploads"] += 1
+            elif et == "VIDEO_BLOCKED":
+                channels[ch]["blocked"] += 1
+            ts = e.get("timestamp", "")
+            if ts > channels[ch]["last_event"]:
+                channels[ch]["last_event"] = ts
+    except _QuotaExceeded:
+        return []
 
     return sorted(channels.values(), key=lambda c: c["last_event"], reverse=True)
 
@@ -192,7 +204,11 @@ async def get_videos(
     q = db.collection("ingestion_ledger")
     if status:
         q = q.where("status", "==", status.upper())
-    docs = list(q.limit(limit * 2).stream())  # over-fetch for client-side ID filter
+
+    try:
+        docs = list(q.limit(limit * 2).stream())
+    except _QuotaExceeded:
+        return []
 
     results: list[dict[str, Any]] = []
     for doc in docs:
@@ -223,16 +239,19 @@ async def get_errors(
         return []
 
     results: list[dict[str, Any]] = []
-    for doc in db.collection("failed_videos").limit(limit).stream():
-        d = doc.to_dict()
-        results.append({
-            "video_id":    doc.id,
-            "title":       d.get("title", ""),
-            "source_url":  d.get("source_url", ""),
-            "retry_count": d.get("retry_count", 0),
-            "error":       (d.get("error") or "")[:500],
-            "failed_at":   str(d.get("failed_at", "")),
-        })
+    try:
+        for doc in db.collection("failed_videos").limit(limit).stream():
+            d = doc.to_dict()
+            results.append({
+                "video_id":    doc.id,
+                "title":       d.get("title", ""),
+                "source_url":  d.get("source_url", ""),
+                "retry_count": d.get("retry_count", 0),
+                "error":       (d.get("error") or "")[:500],
+                "failed_at":   str(d.get("failed_at", "")),
+            })
+    except _QuotaExceeded:
+        pass
     return results
 
 

@@ -1,29 +1,29 @@
-import { useMemo } from 'react'
-import { useActivityLog } from './useActivityLog'
+import { useQuery } from '@tanstack/react-query'
 import type { PipelineStats } from '@/types'
 
-/** Derives 24-hour pipeline stats from the live activity_log onSnapshot feed. */
+async function fetchStats(): Promise<PipelineStats> {
+  const res = await fetch('/api/stats')
+  if (!res.ok) throw new Error(`Stats fetch failed: ${res.status}`)
+  return res.json()
+}
+
+/** 24-hour pipeline stats — fetched from the server-side API (no Firestore client reads). */
 export function useStats(): { stats: PipelineStats; loading: boolean } {
-  const { events, loading } = useActivityLog(2000)
+  const { data, isPending } = useQuery({
+    queryKey:  ['stats'],
+    queryFn:   fetchStats,
+    staleTime: 60_000,      // treat as fresh for 60 s
+    refetchInterval: 60_000, // poll every 60 s while tab is visible
+  })
 
-  const stats = useMemo<PipelineStats>(() => {
-    const cutoff = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString()
-    const recent = events.filter(e => (e.timestamp ?? '') >= cutoff)
+  const stats: PipelineStats = data ?? {
+    uploads_24h:      0,
+    blocked_24h:      0,
+    failed_24h:       0,
+    success_rate:     0,
+    uploads_per_hour: 0,
+    total_events:     0,
+  }
 
-    const uploads = recent.filter(e => e.event_type === 'VIDEO_UPLOADED').length
-    const blocked  = recent.filter(e => e.event_type === 'VIDEO_BLOCKED').length
-    const failed   = recent.filter(e => e.event_type === 'SCRAPE_FAILED').length
-    const total = uploads + blocked + failed
-
-    return {
-      uploads_24h:      uploads,
-      blocked_24h:      blocked,
-      failed_24h:       failed,
-      success_rate:     total > 0 ? Math.round((uploads / total) * 1000) / 10 : 0,
-      uploads_per_hour: Math.round((uploads / 24) * 100) / 100,
-      total_events:     recent.length,
-    }
-  }, [events])
-
-  return { stats, loading }
+  return { stats, loading: isPending }
 }
