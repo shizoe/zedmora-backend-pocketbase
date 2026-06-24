@@ -19,6 +19,7 @@ import sys
 import time
 import traceback
 import uuid
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -100,10 +101,14 @@ def get_firestore_client() -> firestore.Client:
 
 
 def is_completed(db: firestore.Client, video_id: str) -> bool:
+    from google.api_core.exceptions import ResourceExhausted
     t0 = time.perf_counter()
-    doc = db.collection("ingestion_ledger").document(video_id).get()
-    firestore_latency_seconds.labels(operation="read").observe(time.perf_counter() - t0)
-    return doc.exists and doc.to_dict().get("status") == "COMPLETED"
+    try:
+        doc = db.collection("ingestion_ledger").document(video_id).get()
+        firestore_latency_seconds.labels(operation="read").observe(time.perf_counter() - t0)
+        return doc.exists and doc.to_dict().get("status") == "COMPLETED"
+    except ResourceExhausted:
+        raise  # let run() catch and exit cleanly rather than silently skipping dedup
 
 
 def set_ledger_status(
@@ -452,6 +457,120 @@ def upload_video(
         raise RuntimeError("yt-dlp download failed or produced an empty file.")
     return upload_via_local_file(client, title)
 
+# ─── Dynamic upload budget ────────────────────────────────────────────────────
+
+def fetch_dm_account_constraints(client: dm_sdk.Dailymotion) -> dict:
+    """
+    Query GET /me?fields=limits,partner for the authenticated account.
+
+    The Dailymotion API exposes only per-video media constraints — NOT a daily
+    upload count limit.  The `limits` object currently contains:
+        video_duration  (int, seconds)  — maximum length per upload
+        video_size      (int, bytes)    — maximum file size per upload
+
+    A separate `partner` boolean indicates account tier.
+
+    Daily upload count limits are enforced server-side but are not surfaced
+    via this endpoint; MAX_DAILY_UPLOADS (env var) is the authoritative cap.
+
+    Returns a dict with keys: video_duration_secs, video_size_bytes, is_partner.
+    """
+    defaults = {"video_duration_secs": 7200, "video_size_bytes": 4_294_967_296, "is_partner": False}
+    try:
+        resp = client.get("/me", {"fields": "limits,partner"})
+        limits = (resp or {}).get("limits") or {}
+        defaults["video_duration_secs"] = int(limits.get("video_duration", defaults["video_duration_secs"]))
+        defaults["video_size_bytes"]    = int(limits.get("video_size",     defaults["video_size_bytes"]))
+        defaults["is_partner"]          = bool((resp or {}).get("partner", False))
+        log.info(
+            "dm_account_constraints_fetched",
+            stage="catalog",
+            video_duration_limit_secs=defaults["video_duration_secs"],
+            video_size_limit_bytes=defaults["video_size_bytes"],
+            is_partner=defaults["is_partner"],
+            note="Daily upload count limit is NOT exposed by the Dailymotion API; MAX_DAILY_UPLOADS env var is authoritative.",
+        )
+    except Exception as exc:
+        log.warning(
+            "dm_account_constraints_fetch_failed",
+            stage="catalog",
+            reason=str(exc)[:200],
+            fallback=defaults,
+        )
+    return defaults
+
+
+def count_uploads_last_24h(db: firestore.Client) -> int:
+    """
+    Count VIDEO_UPLOADED events in activity_log within the past 24 hours.
+
+    Uses server_ts (Firestore native timestamp) for accurate time comparison.
+    Falls back to 0 on query failure — the circuit breaker still applies in that case.
+
+    NOTE: Requires a composite Firestore index on activity_log:
+      event_type ASC, server_ts ASC
+    Firestore will surface a URL to create the index in the error message if absent.
+    """
+    from google.cloud.firestore_v1.base_query import FieldFilter
+    cutoff = datetime.now(tz=timezone.utc) - timedelta(hours=24)
+    try:
+        docs = (
+            db.collection("activity_log")
+            .where(filter=FieldFilter("event_type", "==", "VIDEO_UPLOADED"))
+            .where(filter=FieldFilter("server_ts", ">=", cutoff))
+            .stream()
+        )
+        count = sum(1 for _ in docs)
+        log.info(
+            "uploads_last_24h_counted",
+            stage="catalog",
+            uploads_last_24h=count,
+            since=cutoff.isoformat(),
+        )
+        return count
+    except Exception as exc:
+        log.warning(
+            "uploads_last_24h_count_failed",
+            stage="catalog",
+            reason=str(exc)[:300],
+            fallback=0,
+        )
+        return 0
+
+
+def calculate_upload_budget(
+    client: dm_sdk.Dailymotion,
+    db: firestore.Client,
+) -> tuple[int, int, int]:
+    """
+    Compute safe upload capacity for this run.
+
+    The Dailymotion API does not expose a daily upload count limit, so
+    MAX_DAILY_UPLOADS (env var, default 15) is the authoritative ceiling.
+    The 24-hour Firestore lookback provides consumption across all prior runs
+    in the same rolling window, so each of the four daily timer ticks receives
+    only its fair share of the budget.
+
+    Returns (budget, effective_limit, uploads_done):
+      budget         = max(0, effective_limit - uploads_done)
+      effective_limit = MAX_DAILY_UPLOADS (the daily cap set in app-pipeline.env)
+      uploads_done   = VIDEO_UPLOADED events in activity_log over the last 24 hours
+    """
+    fetch_dm_account_constraints(client)   # log per-video limits and partner tier
+    effective_limit = MAX_DAILY_UPLOADS
+    uploads_done    = count_uploads_last_24h(db)
+    budget          = max(0, effective_limit - uploads_done)
+
+    log.info(
+        "upload_budget_calculated",
+        stage="catalog",
+        effective_limit=effective_limit,
+        uploads_last_24h=uploads_done,
+        remaining_budget=budget,
+    )
+    return budget, effective_limit, uploads_done
+
+
 # ─── Per-video pipeline orchestration ────────────────────────────────────────
 
 _COPYRIGHT_KEYWORDS  = frozenset({"copyright", "content_owner", "blocked", "dmca", "takedown"})
@@ -649,6 +768,32 @@ def run() -> None:
     _configure_events(db)
     _start_alert_scheduler(db)
 
+    # ── Dynamic upload budget (queried once before any scraping begins) ───────
+    upload_budget, account_limit, uploads_done = calculate_upload_budget(client, db)
+    emit_event(db, EventType.SCRAPE_STARTED, extra={
+        "phase": "quota_check",
+        "calculated_safe_slots": str(upload_budget),
+        "account_limit": str(account_limit),
+        "uploads_last_24h": str(uploads_done),
+    })
+    if upload_budget <= 0:
+        log.warning(
+            "pipeline_quota_exhausted",
+            stage="catalog",
+            status="QUOTA_EXHAUSTED",
+            account_limit=account_limit,
+            uploads_last_24h=uploads_done,
+            remaining_budget=0,
+            remediation_hint=(
+                "Daily upload quota already consumed in the last 24 hours. "
+                "Pipeline exiting cleanly — systemd will not report a crash. "
+                "Processing will resume automatically in the next scheduled run."
+            ),
+        )
+        TMP_FILE.unlink(missing_ok=True)
+        clear_context()
+        return
+
     successful_uploads = 0
 
     for channel_url in SOURCE_CHANNELS:
@@ -679,17 +824,19 @@ def run() -> None:
         rate_limited = False
 
         for i, entry in enumerate(entries, start=1):
-            # ── Proactive upload cap ──────────────────────────────────────────
-            if successful_uploads >= MAX_DAILY_UPLOADS:
+            # ── Proactive upload cap (uses dynamic budget, not static constant) ─
+            if successful_uploads >= upload_budget:
                 log.warning(
                     "pipeline_upload_cap_reached",
                     stage="upload",
                     successful_uploads=successful_uploads,
-                    max_daily_uploads=MAX_DAILY_UPLOADS,
+                    upload_budget=upload_budget,
+                    account_limit=account_limit,
+                    uploads_last_24h=uploads_done,
                     remediation_hint=(
-                        f"Reached MAX_DAILY_UPLOADS={MAX_DAILY_UPLOADS}. "
-                        "Stopping proactively to avoid API rate limit. "
-                        "Set MAX_DAILY_UPLOADS env var to adjust the threshold."
+                        f"Reached dynamic upload budget ({upload_budget} slots). "
+                        "Stopping proactively to stay within Dailymotion quota. "
+                        "Adjust MAX_DAILY_UPLOADS in app-pipeline.env if needed."
                     ),
                 )
                 rate_limited = True
@@ -716,6 +863,25 @@ def run() -> None:
                 )
                 rate_limited = True
                 break
+            except Exception as exc:
+                from google.api_core.exceptions import ResourceExhausted
+                if isinstance(exc, ResourceExhausted):
+                    # Firestore daily read quota exhausted — exit cleanly so
+                    # systemd does not record a crash. Quota resets at midnight
+                    # Pacific; the next scheduled run will proceed normally.
+                    log.warning(
+                        "pipeline_firestore_quota_exhausted",
+                        stage="upload",
+                        successful_uploads=successful_uploads,
+                        remediation_hint=(
+                            "Firestore daily read quota exceeded. Pipeline exiting cleanly. "
+                            "Quota resets at midnight Pacific time. Consider upgrading to "
+                            "the Blaze plan to remove the 50K reads/day limit."
+                        ),
+                    )
+                    rate_limited = True
+                    break
+                raise  # any other unexpected exception still surfaces
 
             time.sleep(_get_current_delay(db))
 

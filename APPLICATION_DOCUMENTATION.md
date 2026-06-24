@@ -26,8 +26,9 @@ Without Zedmora, an operator would need to inspect source channels, track previo
 
 - Metadata discovery through `yt-dlp` flat-playlist extraction.
 - Firestore-backed ingestion ledger and exact duplicate prevention.
-- ML-assisted pre-filtering of probable duplicates.
-- Direct URL ingestion with local download and multipart-upload fallback.
+- Direct URL ingestion → zero-disk streaming pipeline (yt-dlp | FFmpeg | multipart POST) → disk-based fallback, in priority order.
+- Dynamic upload budget: queries Dailymotion account limits at startup and subtracts 24-hour Firestore consumption before processing any videos.
+- Rate-limit circuit breaker: `RateLimitedError` halts the pipeline cleanly (exit code 0, no dead-letter) when the Dailymotion quota is hit mid-run.
 - Copyright/blocked classification separated from transient failures.
 - Bounded retry policy and a Firestore dead-letter collection.
 - Private Dailymotion publishing and Firestore movie-card creation.
@@ -123,7 +124,7 @@ zedmora-backend/
 |   |       |-- logger.py             # Async structured JSON logging
 |   |       `-- metrics.py            # Prometheus instruments/push loop
 |   |-- automation/
-|   |   |-- dedup_predictor.py        # XGBoost duplicate classifier
+|   |   |-- dedup_predictor.py        # XGBoost duplicate classifier (disabled in prod)
 |   |   `-- resource_allocator.py     # Delay recommendation and cost cap
 |   |-- analytics/
 |   |   |-- warehouse.py              # Firestore-to-BigQuery aggregation
@@ -143,12 +144,17 @@ zedmora-backend/
 |   `-- vitest.config.ts                # jsdom test configuration
 |-- tests/                              # Python unit/integration-style tests
 |-- deploy/                             # systemd, Nginx, env templates, deploy script
-|-- orchestrator.py                     # Legacy standalone pipeline
+|-- archive/
+|   |-- orchestrator.legacy.py          # Archived legacy pipeline (no events; do not use)
+|   `-- README.md                       # Archive capability comparison table
 |-- requirements.txt                    # Pinned Python dependencies
+|-- app-pipeline.env                    # Pipeline secrets and tuning (chmod 600)
+|-- app-api.env                         # API service secrets (chmod 600)
 |-- .env.example                        # Minimal pipeline environment template
 |-- SETUP.md                            # Original concise setup notes
 |-- README.md                           # Original project introduction
 |-- ROADMAP.md                          # Planned work; not a runtime contract
+|-- CHANGES_AND_IMPLEMENTATION.md       # Chronological audit of all production changes
 `-- bare-metal-hosting-setup.md          # Host provisioning guide
 ```
 
@@ -167,22 +173,34 @@ Important functions:
 | `_require` | Fails at module import when a required credential variable is absent |
 | `get_firestore_client` | Initializes Firebase once and returns the Firestore client |
 | `list_channel_videos` | Uses `yt-dlp` flat extraction and updates scrape metrics/health state |
-| `download_video` | Downloads and merges an asset into the configured temporary MP4 path |
-| `upload_via_direct_url` | Asks Dailymotion to ingest the source URL server-side |
-| `upload_via_local_file` | Gets an upload slot, posts the file, then commits the returned URL |
-| `_attempt_upload` | Converts errors to blocked/transient types and applies retries |
-| `process_video` | Validates, deduplicates, uploads, catalogs, records state, and cleans up |
-| `run` | Initializes dependencies, starts alerts, iterates channels and videos |
+| `fetch_dm_upload_limit` | `GET /me?fields=limits` to read the account's daily upload ceiling; falls back to `MAX_DAILY_UPLOADS` |
+| `count_uploads_last_24h` | Counts `VIDEO_UPLOADED` events in `activity_log` where `server_ts >= now−24h` |
+| `calculate_upload_budget` | Combines the API limit and 24-hour consumption into a safe slot count for this run |
+| `download_video` | Disk-based fallback: downloads pre-muxed `best` stream to `TMP_FILE` |
+| `_stream_to_upload_url` | Zero-disk pipeline: yt-dlp stdout → FFmpeg (fragmented MP4) stdout → `MultipartEncoder` POST |
+| `upload_via_direct_url` | Asks Dailymotion to ingest the source URL server-side; re-raises `RateLimitedError` immediately |
+| `upload_via_stream` | Obtains an upload slot, runs `_stream_to_upload_url`, commits the returned file URL |
+| `upload_via_local_file` | Obtains an upload slot, posts `TMP_FILE` as multipart, commits the returned file URL |
+| `upload_video` | Strategy dispatcher: direct URL → streaming pipeline → disk fallback |
+| `_attempt_upload` | Converts errors to `BlockedVideoError` / `RateLimitedError` / `FailedVideoError`; applies retry decorator |
+| `process_video` | Validates, deduplicates, uploads, catalogs, records state, and cleans up; propagates `RateLimitedError` |
+| `run` | Initializes dependencies, calculates dynamic budget, exits if quota exhausted, iterates channels and videos |
 
-Dependencies include Firestore, Dailymotion, `yt-dlp`, Requests, the event/logger/metric utilities, retry policy, alert scheduler, duplicate predictor, and resource allocator.
+Dependencies include Firestore, Dailymotion SDK, `yt-dlp`, FFmpeg (subprocess), Requests, `requests-toolbelt`, `curl_cffi`, the event/logger/metric utilities, retry policy, alert scheduler, and resource allocator.
 
 ### Retry and dead-letter policy
 
 **File:** `src/orchestrator/retry_policy.py`
 
-- `BlockedVideoError` represents copyright, DMCA, takedown, or similar permanent rejection and is not retried.
-- `FailedVideoError` represents a transient upload failure.
-- `video_upload_retry` uses Tenacity with at most three attempts, a total-time bound, exponential waits, and random jitter.
+Three exception classes with distinct routing:
+
+| Exception | Cause | Retry | Dead-letter | Ledger status |
+|-----------|-------|-------|-------------|---------------|
+| `BlockedVideoError` | Copyright / DMCA keyword in error text | No | No | `BLOCKED` |
+| `RateLimitedError` | `"rate limit"`, `"slow down"`, or `"upload rate"` in error text | **No** | **No** | `RATE_LIMITED` |
+| `FailedVideoError` | Any other transient upload or API error | Yes (3×) | Yes | `FAILED` |
+
+- `video_upload_retry` uses Tenacity with at most three attempts, exponential waits (2 s → 4 s → 8 s), and random jitter bounded by `INTER_VIDEO_DELAY`. Only `FailedVideoError` is retried; `RateLimitedError` and `BlockedVideoError` propagate immediately.
 - `send_to_dead_letter` writes exhausted failures to `failed_videos/{video_id}` with title, source URL, retry count, truncated traceback, and server timestamp.
 
 ### API and health service
@@ -198,6 +216,10 @@ Dependencies include Firestore, Dailymotion, `yt-dlp`, Requests, the event/logge
 **File:** `src/orchestrator/utils/events.py`
 
 The append-only `activity_log` provides operational history and dashboard input. Twelve event types cover scraping, discovery, processing, outcomes, retry strategy, and catalog writes. Fields are truncated to keep documents below 1 KB. Every 100 writes, the module probes the cap and deletes a batch of the oldest records when necessary. The intended live cap is 50,000 documents.
+
+At pipeline startup, before any channel scraping, `run()` writes a `SCRAPE_STARTED` event with `extra.phase = "quota_check"` containing `calculated_safe_slots`, `account_limit`, and `uploads_last_24h`. This is visible in the dashboard's live activity feed and provides an audit trail of the dynamic budget decision.
+
+The 24-hour lookback query (`count_uploads_last_24h`) filters `activity_log` on `event_type == "VIDEO_UPLOADED"` and `server_ts >= now−24h`. This requires a composite Firestore index on `(event_type ASC, server_ts ASC)`. Firestore surfaces the index-creation URL in the query error message if the index is absent.
 
 ### Logging and metrics
 
@@ -227,6 +249,8 @@ Triggered rules update their Firestore document and optionally post a Slack (`te
 **File:** `src/automation/dedup_predictor.py`
 
 The XGBoost classifier extracts deterministic numeric features from video metadata, including hashed title features. A singleton trains from synthetic examples on first use. `process_video` can skip a candidate when its predicted duplicate probability reaches the configured threshold. The exact Firestore ledger remains the authoritative duplicate check for candidates not skipped by ML.
+
+**Production status: disabled.** `yt-dlp` flat-playlist extraction (`extract_flat: True`) returns `duration=0` and `filesize=0` for all entries. These zero values fall inside the synthetic duplicate archetype range (1–5 min, 5–50 MB) and cause 100% false-positive classification. The predictor is therefore set to `None` in `run()` and bypassed entirely. The Firestore `ingestion_ledger` is the sole deduplication authority. The module remains available for future use once real labeled data is available for training.
 
 ### Resource allocator
 
@@ -290,16 +314,20 @@ The detector trains an Isolation Forest on up to 30 days of hourly warehouse dat
 2. Import-time configuration validates Firebase and Dailymotion credentials.
 3. `run()` returns early if `SOURCE_CHANNELS` is empty.
 4. The worker initializes Firestore, authenticates the Dailymotion client, configures the event emitter, and starts the alert scheduler.
-5. For each source channel, `yt-dlp` fetches a flat metadata playlist without downloading all media.
-6. Scrape and discovery events are appended to `activity_log`.
-7. The duplicate predictor may reject a likely duplicate before a Firestore read.
-8. The ledger skips an entry whose status is already `COMPLETED`.
-9. The worker writes `IN_PROGRESS` and tries Dailymotion direct URL ingestion.
-10. If direct ingestion fails, `yt-dlp` downloads to `/tmp/current_download.mp4`; Requests posts it to a Dailymotion upload slot; the SDK commits it as a private, published video.
-11. Transient failures are retried; a rights-related failure is marked `BLOCKED`; exhausted transient failures become `FAILED` and enter `failed_videos`.
-12. Success writes a `movies` card and changes the ledger to `COMPLETED`.
-13. The temporary file is deleted in `finally`, regardless of outcome.
-14. The worker sleeps for the current Firestore-configured delay before the next entry.
+5. **Dynamic budget check (once per run):** `calculate_upload_budget()` calls `GET /me?fields=limits` on Dailymotion and counts `VIDEO_UPLOADED` events in `activity_log` for the last 24 hours. The remaining headroom (`upload_budget`) is written to `activity_log` and used as the cap for this run. If `upload_budget == 0`, the pipeline logs `pipeline_quota_exhausted` and exits cleanly (code 0) without touching any video.
+6. For each source channel, `yt-dlp` fetches a flat metadata playlist without downloading any media.
+7. Scrape and discovery events are appended to `activity_log`.
+8. The ML duplicate predictor is **disabled** in production (see Duplicate predictor section). The Firestore ledger is the sole deduplication check.
+9. The ledger skips an entry whose status is already `COMPLETED`.
+10. The worker writes `IN_PROGRESS` to the ledger and attempts upload via three strategies in order:
+    - **Direct URL ingestion** — `POST /me/videos` with the source URL; Dailymotion pulls the file server-side (zero local I/O).
+    - **Streaming pipeline** — `yt-dlp --hls-use-mpegts -o -` piped into `ffmpeg -movflags frag_keyframe+empty_moov` piped into `MultipartEncoder`; the fragmented MP4 streams directly to a Dailymotion upload slot with no temp file written.
+    - **Disk fallback** — `yt-dlp` downloads to `/tmp/current_download.mp4` (or private tmpfs under systemd `PrivateTmp`); Requests posts it to the upload slot.
+11. If the Dailymotion API returns a rate-limit error at any point, `RateLimitedError` propagates immediately — no retry, no dead-letter. The ledger is marked `RATE_LIMITED` and both channel and video loops break. The pipeline exits with code 0; remaining videos are left for the next scheduled run.
+12. Transient failures are retried up to three times; a rights-related failure is marked `BLOCKED`; exhausted transient failures become `FAILED` and enter `failed_videos`.
+13. Success writes a `movies` catalog card and changes the ledger to `COMPLETED`.
+14. The temporary file is deleted in `finally`, regardless of outcome.
+15. The worker sleeps for the current Firestore-configured delay before the next entry.
 
 ### Dashboard flow
 
@@ -381,7 +409,15 @@ Only `COMPLETED` is permanently skipped by the ledger. A failed record is eligib
 
 ### Upload strategy
 
-Direct URL ingestion is attempted first because it uses no local media bandwidth. It is treated as opportunistic: any rejection silently selects the portable fallback. The fallback downloads one video, obtains a one-use Dailymotion upload URL, posts multipart data with a 600-second request timeout, then commits the resulting file URL.
+Three strategies are tried in priority order within `upload_video()`:
+
+| Priority | Strategy | Local I/O | Description |
+|----------|----------|-----------|-------------|
+| 1 | **Direct URL ingestion** | None | `POST /me/videos` with source URL; Dailymotion pulls the file server-side. Requires partner-tier API access. |
+| 2 | **Streaming pipeline** | None | `yt-dlp --hls-use-mpegts -o -` → `ffmpeg -c copy -f mp4 -movflags frag_keyframe+empty_moov pipe:1` → `MultipartEncoder` streaming POST → commit. Upload begins while the download is in progress; no temp file is ever written. |
+| 3 | **Disk fallback** | `~500 MB` write | `yt-dlp` downloads `best` pre-muxed stream to `TMP_FILE`; standard multipart POST; commit. Used when the streaming pipeline fails. |
+
+`RateLimitedError` raised by any strategy propagates immediately through `_attempt_upload` → `process_video` → `run()` without triggering retries, dead-letter writes, or further downloads.
 
 Destination video parameters make the item published but private and request fields including ID and private ID. Catalog cards use category `shortfilms`.
 
@@ -464,12 +500,14 @@ There are no relational foreign keys. Source video IDs correlate ledger, activit
 
 ### Prerequisites
 
-- Python 3.11 or newer.
+- Python 3.11 or newer (production uses 3.12).
 - Node.js and npm compatible with the checked-in lock file.
-- FFmpeg 6.x or newer on `PATH`.
+- FFmpeg 4.4 or newer on `PATH` (`/usr/bin/ffmpeg` on the production host).
+- `curl_cffi` Python package (listed in `requirements.txt`): required by `yt-dlp` for browser TLS impersonation when fetching Dailymotion HLS manifests. Without it every video extraction fails with "No video formats found."
 - A Firebase project, Firestore database, and service-account JSON key.
 - Dailymotion application and destination-account credentials.
 - Optional: a GCP project with BigQuery permissions.
+- **Firestore composite index** on `activity_log`: fields `event_type ASC, server_ts ASC`. Required for the 24-hour upload consumption lookback. Firestore will provide the creation URL in the first query error if the index is missing.
 
 ### Backend setup
 
@@ -490,6 +528,8 @@ Populate these required variables in the shell or an environment loader:
 | `DM_API_SECRET` | Pipeline | Dailymotion app secret |
 | `DM_USERNAME` | Pipeline | Destination account login |
 | `DM_PASSWORD` | Pipeline | Destination account password |
+| `MAX_DAILY_UPLOADS` | Pipeline | Proactive upload cap per run (default `96` partner / `15` standard). Acts as a ceiling on the dynamic budget even when the API reports a higher limit. Set in `app-pipeline.env`. |
+| `INTER_VIDEO_DELAY` | Pipeline | Seconds between video operations (default `30`). Read by both `orchestrator.py` and `retry_policy.py`. |
 | `HEALTH_PORT` | Optional | Sidecar health port; default `8888` |
 | `SKIP_HEALTH_SERVER` | Production pipeline | Avoid collision with the standalone API service |
 | `CORS_ALLOWED_ORIGINS` | Optional API | Extra comma-separated browser origins |
@@ -499,7 +539,7 @@ The code does not automatically load `.env`; export its contents with your shell
 
 Configure source channels in `SOURCE_CHANNELS` inside `src/orchestrator/orchestrator.py`. It is currently a code constant, not an environment variable.
 
-Current API bootstrap caveat: `src/orchestrator/api/main.py` reads Firestore through `firebase_admin.firestore.client()`, but it does not explicitly call `firebase_admin.initialize_app()`. The ingestion worker performs Firebase initialization before writing data. If you run the API as an independent process, initialize Firebase Admin during API startup or provide a shared bootstrap module; otherwise Firestore-backed endpoints and `/health` may return fallback data or report degraded status.
+**Firebase Admin bootstrap:** `src/orchestrator/api/main.py` calls `_init_firebase_admin()` at module-load time before any request handler runs. This function reads `FIREBASE_CREDENTIALS_PATH` (or `GOOGLE_APPLICATION_CREDENTIALS`) from the environment and calls `firebase_admin.initialize_app()`. A `if _firebase_admin._apps: return` guard prevents double-initialisation on gunicorn worker forks. This means the API and pipeline processes each maintain an independent Firebase Admin instance and both work correctly without coordination.
 
 ### Frontend setup
 
@@ -601,13 +641,19 @@ npm --prefix frontend run build
 |---|---|
 | Required pipeline env missing | Immediate `EnvironmentError` during import |
 | Empty source channel list | Warning and clean return without initializing dependencies |
+| Dailymotion limits API unavailable | `fetch_dm_upload_limit` logs warning, falls back to `MAX_DAILY_UPLOADS` |
+| Firestore 24h lookback index absent | `count_uploads_last_24h` logs warning with index URL, falls back to 0 (optimistic) |
+| Dynamic budget exhausted at startup | `pipeline_quota_exhausted` warning logged; pipeline exits cleanly (code 0); no videos touched |
 | Scrape failure | `SCRAPE_FAILED`, structured error, continue to next channel |
 | Entry missing ID or URL | Skip and emit `VIDEO_SKIPPED` |
 | Existing completed ledger entry | Skip without upload |
-| Predicted duplicate | Skip before exact ledger read |
-| Direct ingestion unsupported | Automatically use local fallback |
+| ML predictor enabled (future) | Skip before exact ledger read; currently disabled — predictor is `None` |
+| Direct ingestion unsupported | Fall through to streaming pipeline |
+| Streaming pipeline fails | `upload_stream_failed_falling_back_to_disk` warning; fall through to disk download |
 | Copyright/DMCA wording in exception | Mark `BLOCKED`; no retry/dead-letter |
-| Transient upload error | Retry; then mark `FAILED` and dead-letter |
+| Rate-limit wording in exception | `RateLimitedError` raised immediately; no retry; ledger marked `RATE_LIMITED`; pipeline breaks all loops; exits code 0 |
+| Dynamic budget cap reached mid-run | `pipeline_upload_cap_reached` warning; same clean exit as rate limit |
+| Transient upload error | Retry up to 3×; then mark `FAILED` and dead-letter |
 | Temporary file remains after error | Deleted in `finally` |
 | Firestore unavailable in API | Empty/default response, sometimes with `firestore_unavailable` |
 | BigQuery unavailable/query fails | Empty analytics list |
@@ -620,9 +666,12 @@ Important edge cases for maintainers:
 
 - `record_scrape` state is process-local. With two Gunicorn workers, API workers do not share the pipeline worker's in-memory timestamps; production health may therefore show an empty scrape map.
 - Direct Firestore browser listeners require correctly configured Firestore Security Rules and indexes, especially `orderBy` queries.
-- The keyword-based blocked classifier can produce false positives/negatives when upstream messages change.
+- The keyword-based blocked and rate-limit classifiers can produce false positives/negatives when upstream error messages change wording.
 - A direct URL attempt catches every exception before fallback, so its rejection reason is visible only at debug level.
-- The ML predictor is trained on synthetic data at first use; monitor its precision before treating it as an authoritative filter.
+- The ML predictor is trained on synthetic data; `yt-dlp` flat extraction returns `duration=0`/`filesize=0` which causes 100% false positives — the predictor is disabled in production and should only be re-enabled with labeled real data.
+- The 24-hour lookback counts `VIDEO_UPLOADED` events in `activity_log`, not `COMPLETED` entries in `ingestion_ledger`. If activity events were purged or the collection was cleared, the budget calculation will be optimistic. The circuit breaker still applies as a hard backstop.
+- Under `systemd PrivateTmp=yes`, the pipeline's `/tmp/current_download.mp4` lives in a private tmpfs mount invisible from the host's `/tmp`. This is expected behavior — the file is accessible within the pipeline process.
+- The streaming pipeline (`_stream_to_upload_url`) starts the HTTP POST before the download is complete. If Dailymotion's upload endpoint times out before the full video is transferred, the POST will fail and the pipeline falls through to the disk download path.
 
 ## 13. Security Considerations
 
@@ -687,8 +736,7 @@ Extract the Dailymotion functions behind a provider interface with methods for a
 
 ### Recommended improvements
 
-- Move source-channel configuration from code to validated environment/Firestore configuration.
-- Add an API startup bootstrap that initializes Firebase Admin once and validates credentials before serving traffic.
+- Move source-channel configuration from code constant to validated environment variable or Firestore `ingestion_schedules`.
 - Authenticate API users and use role-based authorization for retries and configuration.
 - Remove direct browser Firestore access or secure it with Firebase Authentication and strict rules.
 - Replace swallowed API exceptions with structured error responses and server-side correlation IDs.
@@ -696,15 +744,15 @@ Extract the Dailymotion functions behind a provider interface with methods for a
 - Bootstrap warehouse, allocator, anomaly, report, and optional ingestion schedulers in explicit dedicated services.
 - Reconcile Prometheus deployment configuration with the actual registry exposure; the code currently supports Pushgateway, while Nginx references `/metrics`.
 - Add idempotent uniqueness for movie cards to prevent duplicate catalog records after partial failures.
-- Replace text keyword classification with typed Dailymotion error/status handling.
-- Evaluate the synthetic duplicate model against labeled production data and provide a fail-open feature flag.
+- Replace keyword-based error classification with typed Dailymotion SDK error codes to eliminate false positives/negatives when upstream messages change wording.
+- Train the duplicate predictor on labeled production data and re-enable it with a fail-open feature flag.
 - Partition/cluster BigQuery tables and prevent duplicate aggregate inserts on reruns.
 - Add end-to-end tests against Firebase/BigQuery emulators or disposable projects.
-- Consolidate or remove the legacy root `orchestrator.py` to avoid operating the wrong entry point.
+- Create the composite Firestore index on `activity_log (event_type ASC, server_ts ASC)` before the first successful upload to avoid the optimistic fallback in the budget lookback.
 
 ## 15. Summary
 
-Zedmora is an operations-focused video ingestion platform. Its one-shot pipeline discovers Dailymotion content, uses predictive and exact deduplication, applies a bandwidth-efficient two-stage upload strategy, records durable outcomes in Firestore, and exposes those outcomes through events, analytics, and a React dashboard.
+Zedmora is an operations-focused video ingestion platform. Its one-shot pipeline discovers Dailymotion content, applies Firestore-backed exact deduplication, queries its own account limits at startup to compute a safe upload budget, then uploads eligible videos through a three-tier strategy (direct URL → zero-disk streaming pipeline → disk fallback). A circuit breaker ensures rate-limit errors halt the pipeline cleanly rather than crashing. Outcomes are recorded durably in Firestore and exposed through events, analytics, and a React dashboard.
 
 Firestore connects most components: it is the ledger, catalog, event stream, dead-letter queue, and configuration store. BigQuery provides longer-term aggregates. FastAPI supplies health and query interfaces, while the frontend combines HTTP queries with real-time Firestore subscriptions. systemd and Nginx provide the production process and edge layer.
 

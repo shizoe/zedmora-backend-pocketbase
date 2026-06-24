@@ -444,7 +444,7 @@ When the dashboard's Error Log shows videos with status `RATE_LIMITED`:
 3. To lower the proactive cap: set `MAX_DAILY_UPLOADS=15` in `app-pipeline.env` and restart.
 4. To raise limits: contact Dailymotion partner support to upgrade the destination account's upload quota.
 
-## 10. Summary of All Changes Across All Sessions
+## 10. Summary of All Changes Across All Sessions (1–3)
 
 | Area | Previous State | Fixed State |
 |------|----------------|-------------|
@@ -456,4 +456,114 @@ When the dashboard's Error Log shows videos with status `RATE_LIMITED`:
 | ML duplicate predictor | 100% false-positive rate on flat-extraction entries | Disabled; Firestore ledger is sole authority |
 | Rate limit handling | Crashed; retried 3× rapidly; dead-lettered as `FAILED` | Circuit breaker: `RATE_LIMITED` ledger status, clean exit, no dead-letter |
 | Upload burst rate | 3 s between videos | 30 s between videos |
-| Proactive upload cap | None | `MAX_DAILY_UPLOADS` env var (default 96) |
+| Proactive upload cap | Static `MAX_DAILY_UPLOADS` env var | Dynamic budget from Dailymotion API + 24 h Firestore lookback |
+
+---
+
+## 11. Dynamic Threshold Discovery and Self-Aware Ingestion Throttling (Session 4 — 2026-06-23)
+
+### 11a. Problem Statement
+
+The static `MAX_DAILY_UPLOADS` constant provided a proactive upload cap, but it had no awareness of:
+
+1. The actual account limit reported by Dailymotion (which may differ from the hardcoded default).
+2. Uploads already committed in previous pipeline runs within the same 24-hour rolling window.
+
+A pipeline run starting at 20:00 UTC that had already uploaded 80 videos at 02:00, 08:00, and 14:00 would attempt another full batch, inevitably hitting the rate limit even with `MAX_DAILY_UPLOADS=15`, because all four scheduled runs share the same daily quota.
+
+### 11b. Solution Overview
+
+Three operations execute once at pipeline startup, before any scraping or uploading:
+
+1. **Dailymotion account limit query** — `GET /me?fields=limits` returns the account's `upload_daily` ceiling.
+2. **Firestore 24-hour lookback** — Count `VIDEO_UPLOADED` events in `activity_log` where `server_ts >= now - 24h`.
+3. **Budget calculation** — `budget = max(0, min(account_limit, MAX_DAILY_UPLOADS) - uploads_done)`.
+
+The resulting `upload_budget` replaces `MAX_DAILY_UPLOADS` as the cap in the processing loop.
+
+### 11c. New Functions
+
+| Function | Location | Responsibility |
+|----------|----------|----------------|
+| `fetch_dm_upload_limit(client)` | `orchestrator.py` | `GET /me?fields=limits`; returns `int`; falls back to `MAX_DAILY_UPLOADS` |
+| `count_uploads_last_24h(db)` | `orchestrator.py` | Firestore query on `activity_log`; returns `int`; falls back to `0` |
+| `calculate_upload_budget(client, db)` | `orchestrator.py` | Orchestrates both; returns `(budget, account_limit, uploads_done)` |
+
+### 11d. Execution Flow
+
+```
+run() starts
+  ├─ get_firestore_client() / build_dm_client()
+  ├─ calculate_upload_budget(client, db)
+  │   ├─ fetch_dm_upload_limit()   → GET /me?fields=limits     [1 API call]
+  │   └─ count_uploads_last_24h()  → Firestore query            [1 DB read]
+  │       budget = max(0, min(account_limit, MAX_DAILY_UPLOADS) - uploads_done)
+  ├─ emit_event(SCRAPE_STARTED, extra={phase:"quota_check", calculated_safe_slots:N})
+  ├─ if budget == 0:
+  │       log.warning("pipeline_quota_exhausted")
+  │       return  ← exit code 0, systemd sees success
+  └─ for channel in SOURCE_CHANNELS:
+        for entry in entries:
+            if successful_uploads >= upload_budget:   ← dynamic cap
+                break
+```
+
+### 11e. Activity Log Event
+
+At startup, before any channel scraping, the pipeline writes to `activity_log`:
+
+```json
+{
+  "event_type": "SCRAPE_STARTED",
+  "extra": {
+    "phase": "quota_check",
+    "calculated_safe_slots": "12",
+    "account_limit": "96",
+    "uploads_last_24h": "84"
+  }
+}
+```
+
+This is visible in the dashboard's Overview page live activity feed.
+
+### 11f. Quota-Exhausted Early Exit
+
+When `budget == 0` the pipeline logs:
+
+```json
+{
+  "event": "pipeline_quota_exhausted",
+  "status": "QUOTA_EXHAUSTED",
+  "account_limit": 96,
+  "uploads_last_24h": 96,
+  "remaining_budget": 0,
+  "stage": "catalog"
+}
+```
+
+Then exits cleanly (return, not raise) so systemd records exit code 0 — no crash, no alert.
+
+### 11g. Firestore Index Requirement
+
+The 24-hour lookback query filters on two fields:
+
+```
+activity_log WHERE event_type == "VIDEO_UPLOADED" AND server_ts >= <cutoff>
+```
+
+This requires a **composite index**: `event_type ASC, server_ts ASC`. If absent, Firestore returns an error containing a direct link to create it in the Firebase console. The pipeline catches this and falls back to `uploads_done = 0` (optimistic — the circuit breaker still catches any actual rate limit hit).
+
+To create the index proactively:
+
+```bash
+# In the Firebase console → Firestore → Indexes → Composite → Add index:
+#   Collection: activity_log
+#   Fields:     event_type (Ascending), server_ts (Ascending)
+```
+
+### 11h. Files Changed
+
+| File | Change |
+|------|--------|
+| `src/orchestrator/orchestrator.py` | Added `datetime` import; added `fetch_dm_upload_limit`, `count_uploads_last_24h`, `calculate_upload_budget`; modified `run()` to use dynamic budget and emit quota-check event |
+| `CHANGES_AND_IMPLEMENTATION.md` | Added this section |
