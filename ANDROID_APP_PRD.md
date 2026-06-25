@@ -272,8 +272,17 @@ interface MovieRepository {
 ```
 
 - Primary query: `movies` collection, `orderBy("created_at", DESCENDING)`
-- Enable Firestore offline persistence: `FirebaseFirestore.getInstance().firestoreSettings = firestoreSettings { isPersistenceEnabled = true }`
+- **Enable Firestore offline persistence** — this is mandatory, not optional:
+  ```kotlin
+  // In FirebaseModule.kt (Hilt module) — call once at app start
+  FirebaseFirestore.getInstance().firestoreSettings = firestoreSettings {
+      isPersistenceEnabled = true
+      cacheSizeBytes = FirebaseFirestoreSettings.CACHE_SIZE_UNLIMITED
+  }
+  ```
+  With persistence enabled, returning users serve the catalog from local SQLite cache. Only delta changes (new movies since last open) are fetched from the server. This reduces returning-user reads from ~116 to ~5 per session — a 96% reduction that keeps the free tier viable to ~1,300 sessions/day.
 - Implement Paging 3 for infinite scroll (50 items per page using `startAfter()`)
+- Use `.get(Source.CACHE)` for non-critical reads (e.g., related movies, detail screen refetch) to avoid burning quota on data the user has already loaded
 
 ---
 
@@ -380,7 +389,10 @@ fun buildMediaItem(movie: MovieCard): MediaItem =
 - `FLAG_KEEP_SCREEN_ON` during playback
 - Audio focus handling: pause on incoming call, resume after
 - Lock screen notification with media controls (MediaSession)
-- Save position to `users/{uid}/watch_history/{movieId}` every 10 seconds
+- Save position to `users/{uid}/watch_history/{movieId}` **every 5 minutes** while playing, and immediately on `onPause` / `onStop` / video completion
+  - **Do not save every 10 seconds** — at 10s intervals a single 45-minute session consumes 270 Firestore writes, exhausting the free-tier 20K writes/day limit after only 73 sessions
+  - 5-minute intervals reduce writes to 9 per session → 2,200+ sessions before write quota is hit
+  - Use a `Handler` / `coroutineScope` periodic job; cancel it in `onPause` and flush the latest position synchronously before cancelling
 - On re-open: resume from saved position (show "Resume from 12:45?" snackbar)
 
 ---
@@ -466,7 +478,7 @@ Use `androidx.tv` Compose for TV:
 
 ### 2.2 Continue Watching
 
-Write to `users/{uid}/watch_history/{movieId}` every 10 seconds:
+Write to `users/{uid}/watch_history/{movieId}` **every 5 minutes** while playing, plus immediately on pause/stop/completion:
 ```kotlin
 data class WatchProgress(
     val movieId: String = "",
@@ -477,6 +489,28 @@ data class WatchProgress(
     val thumbnailSmallUrl: String = "",
     val title: String = "",
 )
+```
+
+**Save schedule — critical for staying within Firestore free tier:**
+```kotlin
+// In PlayerViewModel
+private var progressJob: Job? = null
+
+fun startProgressSave(movieId: String) {
+    progressJob = viewModelScope.launch {
+        while (isActive) {
+            delay(5 * 60 * 1000L)  // every 5 minutes
+            saveProgress(movieId)
+        }
+    }
+}
+
+fun stopProgressSave(movieId: String) {
+    progressJob?.cancel()
+    // Flush final position synchronously before stopping
+    viewModelScope.launch { saveProgress(movieId) }
+}
+// Call stopProgressSave() from onPause(), onStop(), and on video completion
 ```
 
 - "Continue Watching" row on Home: query `watch_history` orderBy `lastWatched` DESC, filter `completed == false`, limit 10
@@ -1203,3 +1237,9 @@ Create in Firebase console for project `dailymora-5df34`:
 9. **The `streamUrl` field is always available immediately.** The `hlsUrl` may return 404 for up to 12 hours after upload — always implement the HLS → MP4 fallback.
 
 10. **Anonymous auth users** may browse and watch but cannot use watchlist, watch history, or subscription features. Show a "Sign in to save" prompt when they try to access these features.
+
+11. **Firestore quota discipline — Spark free tier limits:**
+    - `movies` reads/day budget: ~49,700 (after pipeline overhead). Each fresh session costs ~116 reads; with offline cache enabled, returning users cost ~5. Keep sessions within budget.
+    - `watch_history` write budget: 20K writes/day. At 9 writes/session (5-min interval), supports ~2,200 sessions/day. **Never save progress more frequently than every 5 minutes.**
+    - Do not open `onSnapshot` real-time listeners on large collections — use `.get()` one-time fetches instead. Only use listeners on small per-user sub-collections (watchlist ≤ 50 docs, watch_history ≤ 20 docs).
+    - Upgrade path: Firebase Blaze plan is $0.06/100K reads and $0.18/100K writes — costs remain under $4/month up to 5,000 DAU with these disciplines in place.
